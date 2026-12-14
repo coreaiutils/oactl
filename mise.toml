@@ -1,0 +1,23 @@
+[tasks.build]
+description = "Build the oactl binary into ./bin/oactl"
+run = 'mkdir -p bin && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/oactl ./cmd/oactl'
+
+[tasks.test]
+description = "Run all unit tests"
+run = "go test -count=1 ./..."
+
+[tasks.test-race]
+description = "Run all tests with the Go race detector enabled"
+run = "go test -race -count=1 ./..."
+
+[tasks.bench]
+description = "Run Go benchmarks across all packages"
+run = "go test -run=^$ -bench=. -benchmem ./..."
+
+[tasks.lint]
+description = "Run go vet static checks"
+run = "go vet ./..."
+
+[tasks.install]
+description = "Install oactl into GOBIN / GOPATH/bin"
+run = 'CGO_ENABLED=0 go install -trimpath -ldflags="-s -w" ./cmd/oactl'

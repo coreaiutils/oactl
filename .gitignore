@@ -1,0 +1,20 @@
+# Binaries & build artifacts
+/bin/
+/oactl
+*.exe
+*.test
+*.out
+coverage.*
+
+# Runtime state & local sockets/locks
+*.sock
+*.pid
+*.lock
+
+# Editor & OS files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
