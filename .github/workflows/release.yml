@@ -1,0 +1,64 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch: # Build and verify only.
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      CASK: Casks/oactl.rb
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: jdx/mise-action@v4
+        with:
+          install_args: go goreleaser
+          cache: true
+
+      - name: Build snapshot without publishing
+        if: github.event_name == 'workflow_dispatch'
+        run: mise run release:snapshot
+
+      - name: Publish GitHub release
+        if: github.event_name == 'push'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: mise run release
+
+      - name: Verify archives and cask
+        working-directory: dist
+        shell: bash
+        run: |
+          sha256sum --check ./*checksums.txt
+          ruby -c "homebrew/$CASK"
+          for target in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64; do
+            archive=(oactl_*_"$target".tar.gz)
+            [[ ${#archive[@]} == 1 && -f "${archive[0]}" ]]
+            digest=$(sha256sum "${archive[0]}" | cut -d' ' -f1)
+            grep -Fq "sha256 \"$digest\"" "homebrew/$CASK"
+          done
+
+      - name: Update Homebrew tap if configured
+        if: github.event_name == 'push' && !contains(github.ref_name, '-')
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::notice::No tap token configured. Skipping the cask update."
+            exit 0
+          fi
+          endpoint="repos/coreaiutils/homebrew-tap/contents/$CASK"
+          sha=$(gh api "$endpoint" --jq .sha)
+          gh api --method PUT "$endpoint" --silent \
+            -f message="Update oactl to $GITHUB_REF_NAME" \
+            -f sha="$sha" -f content="$(base64 -w0 "dist/homebrew/$CASK")"

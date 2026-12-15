@@ -1,3 +1,7 @@
+[tools]
+go = "1.27"
+goreleaser = "2.16.0"
+
 [tasks.build]
 description = "Build the oactl binary into ./bin/oactl"
 run = 'mkdir -p bin && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/oactl ./cmd/oactl'
@@ -21,3 +25,15 @@ run = "go vet ./..."
 [tasks.install]
 description = "Install oactl into GOBIN / GOPATH/bin"
 run = 'CGO_ENABLED=0 go install -trimpath -ldflags="-s -w" ./cmd/oactl'
+
+[tasks."release:check"]
+description = "Validate .goreleaser.yaml"
+run = "goreleaser check"
+
+[tasks."release:snapshot"]
+description = "Build a local snapshot release (all targets, no publish) to verify the pipeline"
+run = "goreleaser release --snapshot --clean"
+
+[tasks.release]
+description = "Publish the GitHub release using GITHUB_TOKEN"
+run = "goreleaser release --clean"

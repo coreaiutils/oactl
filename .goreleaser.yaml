@@ -1,0 +1,62 @@
+# GoReleaser config for oactl.
+# Pure Go (CGO_ENABLED=0) cross-compiles darwin and linux static binaries.
+version: 2
+
+project_name: oactl
+
+before:
+  hooks:
+    - go mod download
+
+builds:
+  - id: oactl
+    binary: oactl
+    main: ./cmd/oactl
+    env:
+      - CGO_ENABLED=0
+    goos: [darwin, linux]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    ldflags:
+      - -s -w -X main.Version={{ .Version }}
+
+archives:
+  - id: default
+    ids: [oactl]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats: [tar.gz]
+    files:
+      - README.md
+
+checksum:
+  name_template: checksums.txt
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-snapshot"
+
+changelog:
+  use: github
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+      - "^ci:"
+
+homebrew_casks:
+  - name: oactl
+    skip_upload: true
+    repository:
+      owner: coreaiutils
+      name: homebrew-tap
+      branch: main
+    directory: Casks
+    homepage: "https://github.com/coreaiutils/oactl"
+    description: "OAuth 2.1 + MCP, OpenAPI, and GraphQL connection manager for mcpgw"
+    hooks:
+      post:
+        install: |
+          if OS.mac?
+            system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/oactl"]
+          end
