@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/alexrios/oactl/internal/bridge"
-	"github.com/alexrios/oactl/internal/vault"
+	"github.com/coreaiutils/oactl/internal/bridge"
+	"github.com/coreaiutils/oactl/internal/vault"
 )
 
 // ServeCmd exposes a single configured connection as an MCP server (stdio or http).

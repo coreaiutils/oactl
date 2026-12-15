@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/alexrios/oactl/internal/config"
-	"github.com/alexrios/oactl/internal/vault"
+	"github.com/coreaiutils/oactl/internal/config"
+	"github.com/coreaiutils/oactl/internal/vault"
 )
 
 // StatusCmd displays non-secret metadata and opq token status for one or all connections.

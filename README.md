@@ -1,6 +1,6 @@
 # `oactl`
 
-Standalone Go binary (`CGO_ENABLED=0`) for OAuth 2.1 lifecycle management and unified Model Context Protocol (MCP), OpenAPI 3.0/3.1, and GraphQL bridging, designed to compose with [`mcpgw`](https://github.com/alexrios/mcp-gateway) (`v5.0`) and [`opq`](https://github.com/alexrios/opq) (`>= 1.5.1`).
+Standalone Go binary (`CGO_ENABLED=0`) for OAuth 2.1 lifecycle management and unified Model Context Protocol (MCP), OpenAPI 3.0/3.1, and GraphQL bridging, designed to compose with [`mcpgw`](https://github.com/coreaiutils/mcp-gateway) (`v5.0`) and [`opq`](https://github.com/alexrios/opq) (`>= 1.5.1`).
 
 ## Architecture & Data Flow
 
@@ -31,7 +31,7 @@ All credentials stay inside `opq` (OS keyring: D-Bus Secret Service on Linux or 
 
 - **Go 1.27+** to build from source (`CGO_ENABLED=0` static binary; cross-compiles to `linux/amd64`, `linux/arm64`, `darwin/arm64`, and `darwin/amd64`).
 - **[`opq`](https://github.com/alexrios/opq) `>= 1.5.1`** on `PATH` (or via `--opq-bin` / `OACTL_OPQ_BIN`).
-- **[`mcpgw`](https://github.com/alexrios/mcp-gateway) `v5.0`** (optional, for Code-Mode gateway composition).
+- **[`mcpgw`](https://github.com/coreaiutils/mcp-gateway) `v5.0`** (optional, for Code-Mode gateway composition).
 
 ```bash
 make build          # builds ./bin/oactl (CGO_ENABLED=0, stripped)
@@ -110,7 +110,7 @@ Global flags on all commands: `-v`/`--verbose` (debug logs to `stderr`), `--vers
 - **Headless / SSH environments:** On Linux without an unlocked D-Bus Secret Service session, `opq` keyring calls fail (`oactl doctor` reports this). For browserless OAuth login, pass `--no-browser --manual-callback` or `--flow device`.
 - **Protocol safety:** OpenAPI compilation caches resolved IR JSON (`< 5 ms` hot load without re-parsing specs) and rejects path traversal (`..`, `/`, `%2f`); GraphQL `query` enforces read-only AST validation via `gqlparser/v2` (`mutate` requires explicit `allow_raw_mutation: true`).
 
-For an optional Linux/macOS system tray companion covering `oactl`, `mcpgw`, and `opq`, see [`mcptray`](https://github.com/alexrios/mcptray).
+For an optional Linux/macOS system tray companion covering `oactl`, `mcpgw`, and `opq`, see [`mcptray`](https://github.com/coreaiutils/mcptray).
 
 ## Verification
 

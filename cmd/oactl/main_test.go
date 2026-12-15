@@ -18,9 +18,9 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"gopkg.in/yaml.v3"
 
-	"github.com/alexrios/oactl/internal/authproxy"
-	"github.com/alexrios/oactl/internal/config"
-	"github.com/alexrios/oactl/internal/vault"
+	"github.com/coreaiutils/oactl/internal/authproxy"
+	"github.com/coreaiutils/oactl/internal/config"
+	"github.com/coreaiutils/oactl/internal/vault"
 )
 
 // buildFakeOPQ creates a faithful fake `opq` v1.5.1 executable in dir backed by JSON files.

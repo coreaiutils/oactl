@@ -7,8 +7,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/alexrios/oactl/internal/config"
-	"github.com/alexrios/oactl/internal/mcpgw"
+	"github.com/coreaiutils/oactl/internal/config"
+	"github.com/coreaiutils/oactl/internal/mcpgw"
 )
 
 // ExportCmd groups export subcommands.

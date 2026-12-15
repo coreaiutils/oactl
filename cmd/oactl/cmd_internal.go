@@ -7,10 +7,10 @@ import (
 
 	"github.com/awnumar/memguard"
 
-	"github.com/alexrios/oactl/internal/authproxy"
-	"github.com/alexrios/oactl/internal/config"
-	"github.com/alexrios/oactl/internal/oauth"
-	"github.com/alexrios/oactl/internal/vault"
+	"github.com/coreaiutils/oactl/internal/authproxy"
+	"github.com/coreaiutils/oactl/internal/config"
+	"github.com/coreaiutils/oactl/internal/oauth"
+	"github.com/coreaiutils/oactl/internal/vault"
 )
 
 // InternalAuthProxyCmd is the hidden `_auth-proxy` subcommand launched under `opq exec`.

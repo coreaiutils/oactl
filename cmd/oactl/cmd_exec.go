@@ -7,9 +7,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/alexrios/oactl/internal/authproxy"
-	"github.com/alexrios/oactl/internal/config"
-	"github.com/alexrios/oactl/internal/vault"
+	"github.com/coreaiutils/oactl/internal/authproxy"
+	"github.com/coreaiutils/oactl/internal/config"
+	"github.com/coreaiutils/oactl/internal/vault"
 )
 
 // ExecCmd ensures a fresh token and delegates execution to `opq exec --env <VAR>=oactl.<conn>.<key> -- <cmd> [args...]`.

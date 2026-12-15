@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/alexrios/oactl/internal/config"
-	"github.com/alexrios/oactl/internal/oauth"
-	"github.com/alexrios/oactl/internal/vault"
+	"github.com/coreaiutils/oactl/internal/config"
+	"github.com/coreaiutils/oactl/internal/oauth"
+	"github.com/coreaiutils/oactl/internal/vault"
 )
 
 // LoginCmd authenticates a connection via OAuth 2.1 or stores a static credential in opq.

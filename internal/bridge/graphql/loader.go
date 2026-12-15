@@ -17,7 +17,7 @@ import (
 	"github.com/vektah/gqlparser/v2"
 	"github.com/vektah/gqlparser/v2/ast"
 
-	"github.com/alexrios/oactl/internal/config"
+	"github.com/coreaiutils/oactl/internal/config"
 )
 
 const introspectionQuery = `query IntrospectionQuery {

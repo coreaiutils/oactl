@@ -14,9 +14,9 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/alexrios/oactl/internal/authproxy"
-	"github.com/alexrios/oactl/internal/bridge"
-	"github.com/alexrios/oactl/internal/config"
+	"github.com/coreaiutils/oactl/internal/authproxy"
+	"github.com/coreaiutils/oactl/internal/bridge"
+	"github.com/coreaiutils/oactl/internal/config"
 )
 
 // ErrReauthRequired indicates upstream authentication has expired or been revoked

@@ -18,8 +18,8 @@ import (
 	"github.com/vektah/gqlparser/v2/formatter"
 	"github.com/vektah/gqlparser/v2/parser"
 
-	"github.com/alexrios/oactl/internal/bridge"
-	"github.com/alexrios/oactl/internal/config"
+	"github.com/coreaiutils/oactl/internal/bridge"
+	"github.com/coreaiutils/oactl/internal/config"
 )
 
 // ErrQueryOnlyViolation is returned when a document passed to `query` is not strictly ast.Query operations.

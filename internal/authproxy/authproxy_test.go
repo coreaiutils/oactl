@@ -20,8 +20,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alexrios/oactl/internal/config"
-	"github.com/alexrios/oactl/internal/vault"
+	"github.com/coreaiutils/oactl/internal/config"
+	"github.com/coreaiutils/oactl/internal/vault"
 )
 
 // inProcessProxy wraps RunProxy in a goroutine to implement ProxyProcess for deterministic tests.

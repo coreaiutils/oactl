@@ -16,14 +16,14 @@ import (
 
 	"github.com/alecthomas/kong"
 
-	"github.com/alexrios/oactl/internal/authproxy"
-	"github.com/alexrios/oactl/internal/bridge"
-	"github.com/alexrios/oactl/internal/bridge/graphql"
-	"github.com/alexrios/oactl/internal/bridge/mcpproxy"
-	"github.com/alexrios/oactl/internal/bridge/openapi"
-	"github.com/alexrios/oactl/internal/config"
-	"github.com/alexrios/oactl/internal/oauth"
-	"github.com/alexrios/oactl/internal/vault"
+	"github.com/coreaiutils/oactl/internal/authproxy"
+	"github.com/coreaiutils/oactl/internal/bridge"
+	"github.com/coreaiutils/oactl/internal/bridge/graphql"
+	"github.com/coreaiutils/oactl/internal/bridge/mcpproxy"
+	"github.com/coreaiutils/oactl/internal/bridge/openapi"
+	"github.com/coreaiutils/oactl/internal/config"
+	"github.com/coreaiutils/oactl/internal/oauth"
+	"github.com/coreaiutils/oactl/internal/vault"
 )
 
 // Version is the semantic version of oactl (overridable via -ldflags).

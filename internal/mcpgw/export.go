@@ -11,7 +11,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/alexrios/oactl/internal/config"
+	"github.com/coreaiutils/oactl/internal/config"
 )
 
 const (

@@ -16,7 +16,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/alexrios/oactl/internal/config"
+	"github.com/coreaiutils/oactl/internal/config"
 )
 
 const spec30YAML = `

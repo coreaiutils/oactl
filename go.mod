@@ -1,4 +1,4 @@
-module github.com/alexrios/oactl
+module github.com/coreaiutils/oactl
 
 go 1.27
 

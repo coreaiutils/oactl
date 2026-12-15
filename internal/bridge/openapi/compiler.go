@@ -19,7 +19,7 @@ import (
 	"github.com/pb33f/libopenapi/datamodel/high/base"
 	v3 "github.com/pb33f/libopenapi/datamodel/high/v3"
 
-	"github.com/alexrios/oactl/internal/config"
+	"github.com/coreaiutils/oactl/internal/config"
 )
 
 const (
