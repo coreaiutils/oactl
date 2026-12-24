@@ -105,6 +105,18 @@ func (p *inProcessProxy) Kill() error {
 	return nil
 }
 
+// shortTempDir replaces t.TempDir for Unix sockets: macOS caps socket paths at 103 bytes,
+// and t.TempDir includes the test name under an already long $TMPDIR.
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "oactl-")
+	if err != nil {
+		t.Fatalf("create short temp dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func waitSocketReady(t *testing.T, sockPath, nonceHex string) *http.Client {
 	t.Helper()
 	client := &http.Client{
@@ -253,7 +265,7 @@ func TestRunProxy_NonceStrippingAllowlistRedirectAndPermissions(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	runDir := filepath.Join(t.TempDir(), "run")
+	runDir := filepath.Join(shortTempDir(t), "run")
 	sockPath := filepath.Join(runDir, "test-proxy.sock")
 	_, nonceHex := startInProcessProxy(t, ProxyOptions{
 		SocketPath:       sockPath,
@@ -415,7 +427,7 @@ func TestRunProxy_SSEStreamingAndScrubbing(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	sockPath := filepath.Join(t.TempDir(), "sse.sock")
+	sockPath := filepath.Join(shortTempDir(t), "sse.sock")
 	_, nonceHex := startInProcessProxy(t, ProxyOptions{
 		SocketPath: sockPath,
 		TargetURL:  upstream.URL,
@@ -458,6 +470,7 @@ func TestAuthTransport_HotSwapWithoutDroppingInFlight(t *testing.T) {
 
 	inFlightStarted := make(chan struct{})
 	releaseInFlight := make(chan struct{})
+	release := sync.OnceFunc(func() { close(releaseInFlight) })
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -475,7 +488,7 @@ func TestAuthTransport_HotSwapWithoutDroppingInFlight(t *testing.T) {
 
 	paths := config.Paths{
 		ConfigDir: t.TempDir(),
-		StateDir:  t.TempDir(),
+		StateDir:  shortTempDir(t),
 		CacheDir:  t.TempDir(),
 	}
 
@@ -510,6 +523,7 @@ func TestAuthTransport_HotSwapWithoutDroppingInFlight(t *testing.T) {
 		t.Fatalf("NewAuthTransport: %v", err)
 	}
 	defer func() { _ = tr.Close() }()
+	defer release() // Closing the proxy and upstream waits for /slow, so a failed test must release it first.
 
 	client := NewHTTPClient(tr)
 
@@ -529,7 +543,11 @@ func TestAuthTransport_HotSwapWithoutDroppingInFlight(t *testing.T) {
 		slowErrCh <- nil
 	}()
 
-	<-inFlightStarted
+	select {
+	case <-inFlightStarted:
+	case err := <-slowErrCh:
+		t.Fatalf("in-flight request ended before reaching upstream: %v", err)
+	}
 
 	// Trigger hot-swap N -> N+1 while /slow is still in flight.
 	if err := tr.SwapToNewProxy(t.Context()); err != nil {
@@ -552,7 +570,7 @@ func TestAuthTransport_HotSwapWithoutDroppingInFlight(t *testing.T) {
 	}
 
 	// Release slow in-flight request on old proxy N and confirm it completes cleanly!
-	close(releaseInFlight)
+	release()
 	if err := <-slowErrCh; err != nil {
 		t.Fatalf("in-flight request failed during hot-swap: %v", err)
 	}
@@ -570,7 +588,7 @@ func TestAuthTransport_RollbackOnSwapFailure(t *testing.T) {
 
 	paths := config.Paths{
 		ConfigDir: t.TempDir(),
-		StateDir:  t.TempDir(),
+		StateDir:  shortTempDir(t),
 		CacheDir:  t.TempDir(),
 	}
 
@@ -668,7 +686,7 @@ func TestAuthTransport_Reactive401RetryAnd403NoRetry(t *testing.T) {
 
 	paths := config.Paths{
 		ConfigDir: t.TempDir(),
-		StateDir:  t.TempDir(),
+		StateDir:  shortTempDir(t),
 		CacheDir:  t.TempDir(),
 	}
 	conn := &config.Connection{
@@ -762,7 +780,7 @@ func TestAuthTransport_InvalidGrantCooldown(t *testing.T) {
 
 	paths := config.Paths{
 		ConfigDir: t.TempDir(),
-		StateDir:  t.TempDir(),
+		StateDir:  shortTempDir(t),
 		CacheDir:  t.TempDir(),
 	}
 	cooldownUntil := time.Now().Add(30 * time.Second)
