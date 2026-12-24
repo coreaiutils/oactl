@@ -31,8 +31,9 @@ import (
 const (
 	defaultProactiveRefreshWindow = 60 * time.Second
 	defaultRefreshTimeout         = 20 * time.Second
-	defaultReadyTimeout           = 5 * time.Second
-	defaultMaxReplayBodyBytes     = 4 * 1024 * 1024 // 4 MiB
+	// opq takes several seconds to start the proxy on a busy machine.
+	defaultReadyTimeout       = 15 * time.Second
+	defaultMaxReplayBodyBytes = 4 * 1024 * 1024 // 4 MiB
 )
 
 var (
