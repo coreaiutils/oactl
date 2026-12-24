@@ -153,6 +153,18 @@ func testPaths(t *testing.T) config.Paths {
 	}
 }
 
+// shortTempDir replaces t.TempDir for Unix sockets: macOS caps socket paths at 103 bytes,
+// and t.TempDir includes the test name under an already long $TMPDIR.
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "oactl-")
+	if err != nil {
+		t.Fatalf("create short temp dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func buildTestOactlBinary(t *testing.T) string {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "oactl")
@@ -311,7 +323,7 @@ func TestE2EServeStdioWithFakeOPQAndAuthProxy(t *testing.T) {
 	}
 
 	xdgConfig := filepath.Join(workDir, "xdg-config")
-	xdgState := filepath.Join(workDir, "xdg-state")
+	xdgState := shortTempDir(t)
 	xdgCache := filepath.Join(workDir, "xdg-cache")
 
 	runBin := func(stdin string, args ...string) (string, string, error) {

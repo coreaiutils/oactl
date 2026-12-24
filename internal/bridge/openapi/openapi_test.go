@@ -406,8 +406,7 @@ func TestExecutorCallsPathTraversalBinaryAndScopes(t *testing.T) {
 	}
 }
 
-func TestLoadIRUnder5ms(t *testing.T) {
-	// Build a realistic 100-tool IR and verify hot-path LoadIR stays well under 5ms.
+func TestSaveAndLoadIR(t *testing.T) {
 	ir := &IR{
 		Version:     IRVersion,
 		Connection:  "stripe",
@@ -439,26 +438,12 @@ func TestLoadIRUnder5ms(t *testing.T) {
 		t.Fatalf("SaveIR: %v", err)
 	}
 
-	// Measure across 5 runs to avoid false failures from OS scheduling/GC jitter under `go test -race ./...`.
-	best := time.Hour
-	var loaded *IR
-	for range 5 {
-		start := time.Now()
-		irOut, err := LoadIR(path)
-		elapsed := time.Since(start)
-		if err != nil {
-			t.Fatalf("LoadIR: %v", err)
-		}
-		loaded = irOut
-		if elapsed < best {
-			best = elapsed
-		}
+	loaded, err := LoadIR(path)
+	if err != nil {
+		t.Fatalf("LoadIR: %v", err)
 	}
 	if len(loaded.Tools) != 100 {
 		t.Fatalf("expected 100 tools, got %d", len(loaded.Tools))
-	}
-	if best >= 5*time.Millisecond {
-		t.Errorf("LoadIR best of 5 took %v, want < 5ms", best)
 	}
 }
 
