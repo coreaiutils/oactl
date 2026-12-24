@@ -485,7 +485,6 @@ func TestAuthTransport_HotSwapWithoutDroppingInFlight(t *testing.T) {
 		}
 	}))
 	defer upstream.Close()
-	defer release() // upstream.Close waits for /slow, so a failed test must release it first.
 
 	paths := config.Paths{
 		ConfigDir: t.TempDir(),
@@ -524,6 +523,7 @@ func TestAuthTransport_HotSwapWithoutDroppingInFlight(t *testing.T) {
 		t.Fatalf("NewAuthTransport: %v", err)
 	}
 	defer func() { _ = tr.Close() }()
+	defer release() // Closing the proxy and upstream waits for /slow, so a failed test must release it first.
 
 	client := NewHTTPClient(tr)
 
