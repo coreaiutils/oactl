@@ -808,3 +808,46 @@ func TestAuthTransport_InvalidGrantCooldown(t *testing.T) {
 		t.Fatalf("RefreshFunc called %d times during cooldown, want 0", refreshCalls.Load())
 	}
 }
+
+func TestAuthTransport_ReportsWhyCredentialCheckFailed(t *testing.T) {
+	tests := []struct {
+		name      string
+		opq       string
+		wantLogin bool
+		wantText  string
+	}{
+		{"opq cannot reach its backend", `echo "dial tcp 127.0.0.1:8200: connect: can't assign requested address" >&2; exit 1`, false, "can't assign requested address"},
+		{"opq is not installed", `echo "opq: command not found" >&2; exit 127`, false, "command not found"},
+		{"no credential stored", `echo "opq: secret \"$2\" not found; run 'opq list' to see stored secrets" >&2; exit 1`, true, "missing or expired credential"},
+		{"credential expired", `echo '{"status":"EXPIRED"}'`, true, "credential expired"},
+		{"credential revoked", `echo '{"status":"REVOKED"}'`, true, "credential revoked"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			opq := filepath.Join(dir, "opq")
+			if err := os.WriteFile(opq, []byte("#!/bin/sh\n"+tt.opq+"\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			const url = "https://api.example.com"
+			tr, err := NewAuthTransport(AuthTransportConfig{
+				ConnName: "demo",
+				Conn:     &config.Connection{Kind: config.KindOpenAPI, URL: url, Auth: &config.AuthConfig{Type: config.AuthAPIKey}},
+				Paths:    config.Paths{ConfigDir: dir, StateDir: dir, CacheDir: dir},
+				Store:    vault.NewOPQStore(opq),
+			})
+			if err != nil {
+				t.Fatalf("NewAuthTransport: %v", err)
+			}
+			defer func() { _ = tr.Close() }()
+
+			_, err = NewHTTPClient(tr).Get(url)
+			if err == nil || !strings.Contains(err.Error(), tt.wantText) {
+				t.Fatalf("error = %v, want it to contain %q", err, tt.wantText)
+			}
+			if got := errors.Is(err, ErrAuthRequired); got != tt.wantLogin {
+				t.Errorf("asks for a login = %v, want %v: %v", got, tt.wantLogin, err)
+			}
+		})
+	}
+}

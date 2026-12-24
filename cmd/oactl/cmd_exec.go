@@ -58,6 +58,8 @@ func (c *ExecCmd) Run(app *AppContext) error {
 				return refErr
 			}
 		}
+	} else if err != nil && !errors.Is(err, vault.ErrSecretNotFound) {
+		return fmt.Errorf("cannot check credential %q: %w", secretKey, err)
 	} else if err != nil || info == nil || !info.IsActive(now) {
 		return authErr(fmt.Errorf("credential %q is missing or inactive: run `oactl login %s`", secretKey, c.Name))
 	}
