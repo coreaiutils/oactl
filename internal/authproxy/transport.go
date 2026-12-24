@@ -405,6 +405,10 @@ func (t *AuthTransport) ensureProxy(ctx context.Context) (*proxyHandle, error) {
 				}
 			}
 
+			if infoErr != nil && !errors.Is(infoErr, vault.ErrSecretNotFound) {
+				// opq itself failed, so a new login would not help.
+				return nil, fmt.Errorf("connection %q: cannot check its credential: %w", t.cfg.ConnName, infoErr)
+			}
 			if infoErr != nil || info == nil || !info.IsActive(now) {
 				reason := "missing or expired credential"
 				if info != nil && info.IsRevoked() {

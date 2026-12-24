@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"os/exec"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -270,6 +271,9 @@ func formatOpqTTL(d time.Duration) string {
 	return fmt.Sprintf("%ds", secs)
 }
 
+// notFoundMessage must not match other failures, such as "opq: command not found".
+var notFoundMessage = regexp.MustCompile(`(?i)\bsecret ("[^"]*" )?not found`)
+
 func isNotFoundMessage(msg string) bool {
-	return strings.Contains(strings.ToLower(msg), "not found")
+	return notFoundMessage.MatchString(msg)
 }

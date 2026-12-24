@@ -204,6 +204,26 @@ paths:
           description: created
 `
 
+func TestExecReportsOPQFailure(t *testing.T) {
+	opq := filepath.Join(t.TempDir(), "opq")
+	if err := os.WriteFile(opq, []byte("#!/bin/sh\necho 'Local Vault unavailable' >&2\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	paths := testPaths(t)
+	run := func(args ...string) (int, string) {
+		var stdout, stderr bytes.Buffer
+		code := runCLI(t.Context(), args, &AppContext{Paths: paths, Store: vault.NewOPQStore(opq), Stdout: &stdout, Stderr: &stderr})
+		return code, stderr.String()
+	}
+	if code, out := run("add", "demo", "--kind", "openapi", "--url", "https://api.example.com", "--auth", "bearer"); code != ExitOK {
+		t.Fatalf("add: code=%d %s", code, out)
+	}
+	code, out := run("exec", "demo", "--", "true")
+	if code != ExitError || !strings.Contains(out, "Local Vault unavailable") || strings.Contains(out, "oactl login") {
+		t.Fatalf("exec: code=%d %s", code, out)
+	}
+}
+
 func TestExitCodesAndUsage(t *testing.T) {
 	paths := testPaths(t)
 	fakeOPQ, _ := buildFakeOPQ(t, t.TempDir())
