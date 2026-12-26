@@ -70,9 +70,10 @@ func TestProperty_ScrubbingReadCloser_MatchesReplaceAll(t *testing.T) {
 			t.Fatalf("iter %d (tok=%q chunk=%d): mismatch\ngot:  %q\nwant: %q", i, tok, chunkSize, got, want)
 		}
 		if sc, ok := sr.(*scrubbingReadCloser); ok {
-			for idx, b := range sc.pending {
+			backing := sc.pending[:cap(sc.pending)]
+			for idx, b := range backing {
 				if b != 0 {
-					t.Fatalf("iter %d: pending[%d]=%d not zeroed on Close", i, idx, b)
+					t.Fatalf("iter %d: pending backing[%d]=%d not zeroed on Close", i, idx, b)
 				}
 			}
 		}
@@ -217,7 +218,8 @@ func TestDrainAwareSSEReader_NoDataRaceOnTimeout(t *testing.T) {
 	draining := make(chan struct{})
 	close(draining)
 	src := &blockingReadCloser{block: make(chan struct{})}
-	r := newDrainAwareSSEReader(src, draining, 15*time.Millisecond)
+	// Exact production ordering from proxy.go: drainAwareSSEReader INSIDE scrubbingReadCloser.
+	r := newScrubbingReadCloser(newDrainAwareSSEReader(src, draining, 15*time.Millisecond), []byte("SECRET_TOKEN"))
 
 	callerBuf := make([]byte, 16)
 	n, err := r.Read(callerBuf)
@@ -231,6 +233,7 @@ func TestDrainAwareSSEReader_NoDataRaceOnTimeout(t *testing.T) {
 	if n2, err2 := r.Read(callerBuf); n2 != 0 || err2 != io.EOF {
 		t.Fatalf("second Read = (%d, %v), want (0, EOF)", n2, err2)
 	}
+	_ = r.Close()
 }
 
 func TestWaitReady_EarlyExitAndSocketPathLimit(t *testing.T) {
@@ -280,9 +283,9 @@ func TestWaitReady_EarlyExitAndSocketPathLimit(t *testing.T) {
 
 type immediateExitProc struct{ err error }
 
-func (p immediateExitProc) Wait() error        { return p.err }
+func (p immediateExitProc) Wait() error            { return p.err }
 func (p immediateExitProc) Signal(os.Signal) error { return nil }
-func (p immediateExitProc) Kill() error        { return nil }
+func (p immediateExitProc) Kill() error            { return nil }
 
 func BenchmarkScrubbingReadCloser10MiB(b *testing.B) {
 	tok := []byte("eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig_abc_def_ghi")

@@ -653,7 +653,7 @@ func Refresh(ctx context.Context, opts RefreshOptions) (*RefreshResult, error) {
 	}
 
 	// (2) Persist access_token to opq with --ttl (clamped against int64 duration overflow).
-	const maxExpiresInSecs = int64(1<<62 - 1) / int64(time.Second)
+	const maxExpiresInSecs = int64(1<<62-1) / int64(time.Second)
 	ttl := DefaultAccessTokenTTL
 	if tr.ExpiresIn > 0 {
 		secs := min(tr.ExpiresIn, maxExpiresInSecs)
@@ -751,15 +751,36 @@ func isSafeMetadataURL(metaRaw, resourceRaw string) bool {
 		return false
 	}
 	scheme := strings.ToLower(mu.Scheme)
+	sameHost := strings.EqualFold(normalizedHostPort(mu), normalizedHostPort(ru))
 	if scheme == "https" {
-		return strings.EqualFold(mu.Host, ru.Host)
+		return sameHost
 	}
 	if scheme == "http" {
 		host := mu.Hostname()
 		isLoopback := host == "127.0.0.1" || host == "localhost" || host == "::1"
-		return isLoopback && strings.EqualFold(mu.Host, ru.Host)
+		return isLoopback && sameHost
 	}
 	return false
+}
+
+func normalizedHostPort(u *url.URL) string {
+	host := u.Hostname()
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		}
+	}
+	if port == "" {
+		return host
+	}
+	if strings.Contains(host, ":") {
+		return "[" + host + "]:" + port
+	}
+	return host + ":" + port
 }
 
 // deviceEndpointCaptureTransport extracts device_authorization_endpoint from
@@ -778,16 +799,17 @@ func (t *deviceEndpointCaptureTransport) RoundTrip(req *http.Request) (*http.Res
 	if strings.Contains(req.URL.Path, "/.well-known/") || strings.Contains(req.URL.Path, "openid-configuration") {
 		body, rErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		_ = resp.Body.Close()
-		if rErr == nil {
-			var doc struct {
-				DeviceAuthorizationEndpoint string `json:"device_authorization_endpoint"`
-			}
-			if json.Unmarshal(body, &doc) == nil && doc.DeviceAuthorizationEndpoint != "" {
-				t.endpoint = doc.DeviceAuthorizationEndpoint
-			}
-			resp.Body = io.NopCloser(bytes.NewReader(body))
-			resp.ContentLength = int64(len(body))
+		if rErr != nil {
+			return nil, rErr
 		}
+		var doc struct {
+			DeviceAuthorizationEndpoint string `json:"device_authorization_endpoint"`
+		}
+		if json.Unmarshal(body, &doc) == nil && doc.DeviceAuthorizationEndpoint != "" {
+			t.endpoint = doc.DeviceAuthorizationEndpoint
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		resp.ContentLength = int64(len(body))
 	}
 	return resp, nil
 }

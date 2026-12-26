@@ -123,7 +123,15 @@ func (c *DoctorCmd) Run(app *AppContext) error {
 		now := app.now()
 		for _, name := range names {
 			conn := cfg.Connections[name]
-			st := inspectConnectionStatus(app, name, conn, now, preloadedSecrets)
+			var st connectionStatus
+			if listErr != nil {
+				st = connectionStatus{Name: name, Kind: conn.Kind, URL: conn.URL, AuthType: conn.EffectiveAuthType(), TokenStatus: "error"}
+				if st.AuthType == config.AuthNone {
+					st.TokenStatus = "none"
+				}
+			} else {
+				st = inspectConnectionStatus(app, name, conn, now, preloadedSecrets)
+			}
 			switch st.TokenStatus {
 			case "none", "active":
 				add("token:"+name, "ok", fmt.Sprintf("auth=%s status=%s", st.AuthType, st.TokenStatus))

@@ -7,15 +7,14 @@ import (
 )
 
 // WriteFileAtomic writes data to path atomically via a temp file in the same
-// directory, ensuring the parent directory exists with mode 0700 and the target
-// file is chmodded to perm before fsync + rename. Best-effort fsyncs the parent
-// directory after rename for crash durability.
+// directory, ensuring the parent directory exists (creating with mode 0700 if absent)
+// and the target file is chmodded to perm before fsync + rename. Best-effort fsyncs
+// the parent directory after rename for crash durability.
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create directory %q: %w", dir, err)
 	}
-	_ = os.Chmod(dir, 0o700)
 
 	tmp, err := os.CreateTemp(dir, ".oactl-*.tmp")
 	if err != nil {

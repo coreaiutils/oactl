@@ -479,14 +479,11 @@ func (sc *schemaCompiler) defNameFor(ref string) string {
 	if name, ok := sc.defNames[ref]; ok {
 		return name
 	}
-	baseName := ref
+	rawName := ref
 	if idx := strings.LastIndexByte(ref, '/'); idx >= 0 && idx+1 < len(ref) {
-		baseName = ref[idx+1:]
+		rawName = ref[idx+1:]
 	}
-	baseName = strings.TrimSpace(baseName)
-	if baseName == "" {
-		baseName = "def"
-	}
+	baseName := sanitizeDefName(rawName)
 	name := baseName
 	if sc.usedNames[name] {
 		for suffix := 2; ; suffix++ {
@@ -500,6 +497,25 @@ func (sc *schemaCompiler) defNameFor(ref string) string {
 	sc.usedNames[name] = true
 	sc.defNames[ref] = name
 	return name
+}
+
+func sanitizeDefName(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		isSafe := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+		if isSafe {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := strings.Trim(b.String(), "_")
+	if out == "" {
+		return "def"
+	}
+	return out
 }
 
 func (sc *schemaCompiler) includeCachedDeps(deps []string) {
@@ -553,15 +569,15 @@ func (sc *schemaCompiler) resolveSchemaProxy(sp *base.SchemaProxy, depth int, vi
 		return nil, true, nil
 	}
 	out, cacheable, deps := sc.resolveSchema(schema, depth+1, visited)
-	if ref != "" && out != nil {
-		if cacheable {
-			sc.memo[ref] = cachedSchema{schema: out, deps: deps}
-		}
+	// Only hoist cacheable (cycle-free, within-depth) schemas into shared $defs so
+	// mutually recursive sibling refs (e.g. A->B->A and B->A->B) never overwrite each other.
+	if ref != "" && out != nil && cacheable {
+		sc.memo[ref] = cachedSchema{schema: out, deps: deps}
 		if depth > 0 {
 			defName := sc.defNameFor(ref)
 			sc.defs[defName] = out
 			allDeps := append([]string{ref}, deps...)
-			return map[string]any{"$ref": "#/$defs/" + defName}, cacheable, allDeps
+			return map[string]any{"$ref": "#/$defs/" + defName}, true, allDeps
 		}
 	}
 	return out, cacheable, deps

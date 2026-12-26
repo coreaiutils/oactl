@@ -1,6 +1,7 @@
 package openapi
 
 import (
+	"encoding/json"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -109,6 +110,78 @@ func TestCompile_DiamondDAGMemoized(t *testing.T) {
 	}
 	if !strings.Contains(string(ir.Tools[0].InputSchema), `"$defs"`) {
 		t.Fatalf("expected $defs in compacted schema: %s", ir.Tools[0].InputSchema)
+	}
+	// Verify every #/$defs/<name> reference resolves to a key in $defs.
+	var doc map[string]any
+	if err := json.Unmarshal(ir.Tools[0].InputSchema, &doc); err != nil {
+		t.Fatalf("unmarshal compacted schema: %v", err)
+	}
+	defs, _ := doc["$defs"].(map[string]any)
+	var checkRefs func(v any)
+	checkRefs = func(v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			if ref, ok := x["$ref"].(string); ok {
+				name := strings.TrimPrefix(ref, "#/$defs/")
+				if _, exists := defs[name]; !exists {
+					t.Fatalf("dangling $ref %q (defs keys=%d)", ref, len(defs))
+				}
+			}
+			for _, child := range x {
+				checkRefs(child)
+			}
+		case []any:
+			for _, child := range x {
+				checkRefs(child)
+			}
+		}
+	}
+	checkRefs(doc)
+}
+
+func TestCompile_MutualCycleSiblingsAndSpecialDefName(t *testing.T) {
+	conn := &config.Connection{Kind: config.KindOpenAPI, URL: "https://api.example.com"}
+	spec := `{
+		"openapi": "3.0.3",
+		"info": {"title": "cyc", "version": "1.0"},
+		"paths": {
+			"/cyc": {"post": {
+				"operationId": "cyc",
+				"requestBody": {"content": {"application/json": {"schema": {
+					"type": "object",
+					"properties": {
+						"a": {"$ref": "#/components/schemas/A"},
+						"b": {"$ref": "#/components/schemas/B"},
+						"p": {"$ref": "#/components/schemas/Page<User>"}
+					}
+				}}}},
+				"responses": {"200": {"description": "ok"}}
+			}}
+		},
+		"components": {"schemas": {
+			"A": {"type": "object", "properties": {"b": {"$ref": "#/components/schemas/B"}}},
+			"B": {"type": "object", "properties": {"a": {"$ref": "#/components/schemas/A"}}},
+			"Page<User>": {"type": "object", "properties": {"id": {"type": "string"}}}
+		}}
+	}`
+	ir, err := CompileBytes("cyc", conn, []byte(spec))
+	if err != nil {
+		t.Fatalf("CompileBytes: %v", err)
+	}
+	s := string(ir.Tools[0].InputSchema)
+	if strings.Contains(s, "Page<User>") {
+		t.Fatalf("unsanitized generic schema name leaked into $ref/$defs: %s", s)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(ir.Tools[0].InputSchema, &doc); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	bodyProps := doc["properties"].(map[string]any)["body"].(map[string]any)["properties"].(map[string]any)
+	// Mutually recursive A and B must remain distinct inline subtrees (never overwriting each other in $defs).
+	aB := bodyProps["a"].(map[string]any)["properties"].(map[string]any)["b"].(map[string]any)
+	bA := bodyProps["b"].(map[string]any)["properties"].(map[string]any)["a"].(map[string]any)
+	if aB["properties"] == nil || bA["properties"] == nil {
+		t.Fatalf("mutual cycle siblings corrupted: a.b=%+v b.a=%+v", aB, bA)
 	}
 }
 

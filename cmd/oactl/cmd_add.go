@@ -85,10 +85,12 @@ func (c *AddCmd) Run(app *AppContext) error {
 			switch {
 			case c.Issuer != "" || c.ClientID != "" || c.ClientMetadataURL != "" || len(c.Scopes) > 0 || c.Resource != "":
 				authType = config.AuthOAuth2
-			case c.APIKeyIn != "" || c.APIKeyName != "":
+			case c.APIKeyIn != "" || c.APIKeyName != "" || strings.TrimSpace(c.Flow) == config.FlowAPIKey:
 				authType = config.AuthAPIKey
 			case c.BasicUsername != "":
 				authType = config.AuthBasic
+			case strings.TrimSpace(c.Flow) != "":
+				authType = config.AuthOAuth2
 			}
 		}
 		conn.Auth = &config.AuthConfig{

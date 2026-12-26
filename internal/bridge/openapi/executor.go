@@ -43,19 +43,19 @@ type IR struct {
 
 // IRTool describes a single compiled OpenAPI operation exposed as an MCP tool.
 type IRTool struct {
-	Name            string         `json:"name"`
-	OperationID     string         `json:"operation_id,omitempty"`
-	Method          string         `json:"method"`
-	Path            string         `json:"path"`
-	Description     string         `json:"description,omitempty"`
-	Tags            []string       `json:"tags,omitempty"`
+	Name            string          `json:"name"`
+	OperationID     string          `json:"operation_id,omitempty"`
+	Method          string          `json:"method"`
+	Path            string          `json:"path"`
+	Description     string          `json:"description,omitempty"`
+	Tags            []string        `json:"tags,omitempty"`
 	InputSchema     json.RawMessage `json:"input_schema"`
-	Parameters      []IRParam      `json:"parameters,omitempty"`
-	BodyContentType string         `json:"body_content_type,omitempty"`
-	BodyRequired    bool           `json:"body_required,omitempty"`
-	BodyArgName     string         `json:"body_arg_name,omitempty"`
-	RequiredScopes  [][]string     `json:"required_scopes,omitempty"`
-	Annotations     IRAnnotations  `json:"annotations"`
+	Parameters      []IRParam       `json:"parameters,omitempty"`
+	BodyContentType string          `json:"body_content_type,omitempty"`
+	BodyRequired    bool            `json:"body_required,omitempty"`
+	BodyArgName     string          `json:"body_arg_name,omitempty"`
+	RequiredScopes  [][]string      `json:"required_scopes,omitempty"`
+	Annotations     IRAnnotations   `json:"annotations"`
 }
 
 // IRParam maps an MCP tool argument to an OpenAPI path, query, or header parameter.
@@ -367,7 +367,11 @@ func (e *Executor) lookupGrantedScopes() map[string]struct{} {
 		return e.cachedMetaSet
 	}
 	meta, err := vault.LoadMetaOrEmpty(e.metaPath)
-	if err != nil || len(meta.GrantedScopes) == 0 {
+	if err != nil {
+		// Do not cache transient read/decode errors as an empty scope set.
+		return nil
+	}
+	if len(meta.GrantedScopes) == 0 {
 		e.cachedMetaMod = fi.ModTime()
 		e.cachedMetaSize = fi.Size()
 		e.cachedMetaSet = map[string]struct{}{}
@@ -437,7 +441,7 @@ func (e *Executor) buildRequest(ctx context.Context, tool IRTool, args map[strin
 			if ct == "" {
 				ct = "application/json"
 			}
-	lowerCT := strings.ToLower(ct)
+			lowerCT := strings.ToLower(ct)
 			switch {
 			case strings.Contains(lowerCT, "x-www-form-urlencoded"):
 				form := url.Values{}

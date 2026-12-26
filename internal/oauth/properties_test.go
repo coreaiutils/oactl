@@ -3,11 +3,9 @@ package oauth
 import (
 	"context"
 	"io"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"strings"
 	"testing"
 
 	"github.com/coreaiutils/oactl/internal/config"
@@ -117,6 +115,4 @@ func TestRefresh_ClampsExpiresInOverflow(t *testing.T) {
 	if res.AccessTokenTTL <= 0 {
 		t.Fatalf("AccessTokenTTL overflowed to %v, want > 0", res.AccessTokenTTL)
 	}
-	_ = math.MaxInt64
-	_ = strings.TrimSpace
 }

@@ -284,7 +284,7 @@ func (b *Bridge) ListResources(ctx context.Context) ([]*mcp.Resource, error) {
 			}
 			b.resetSession(sess)
 			if IsReauthError(err) && b.cachePath != "" {
-				if _, cacheErr := os.Stat(b.cachePath); cacheErr == nil {
+				if _, cacheErr := loadToolCache(b.cachePath); cacheErr == nil {
 					return nil, nil
 				}
 			}

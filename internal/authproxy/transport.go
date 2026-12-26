@@ -382,12 +382,12 @@ func (t *AuthTransport) installHandle(h *proxyHandle, onlyIfNewer bool) (install
 		return cur, nil
 	}
 	old := t.current.Swap(h)
-	t.mu.Unlock()
 	if old != nil && old != h {
 		t.draining.Go(func() {
 			old.stop(t.cfg.DrainHTTPTimeout)
 		})
 	}
+	t.mu.Unlock()
 	return h, nil
 }
 
@@ -423,8 +423,10 @@ func (t *AuthTransport) ensureProxy(ctx context.Context) (*proxyHandle, error) {
 			return h, nil
 		}
 
-		// Isolate shared startup/refresh from the first caller's cancellation deadline.
-		sfCtx := context.WithoutCancel(ctx)
+		// Isolate shared startup/refresh from the first caller's cancellation deadline,
+		// while keeping Store.Info/refresh/spawn bounded against a hung keyring or proxy.
+		sfCtx, sfCancel := context.WithTimeout(context.WithoutCancel(ctx), max(t.cfg.RefreshTimeout, t.cfg.ReadyTimeout))
+		defer sfCancel()
 		now := t.cfg.Now()
 		authType := t.cfg.Conn.EffectiveAuthType()
 		var expiresAt *time.Time
@@ -510,7 +512,8 @@ func (t *AuthTransport) refreshAndSwap(ctx context.Context, seenGen int64) (*pro
 			return cur, nil
 		}
 
-		sfCtx := context.WithoutCancel(ctx)
+		sfCtx, sfCancel := context.WithTimeout(context.WithoutCancel(ctx), max(t.cfg.RefreshTimeout, t.cfg.ReadyTimeout))
+		defer sfCancel()
 		newGen, err := t.refreshLocked(sfCtx, seenGen)
 		if err != nil {
 			return nil, err
@@ -875,17 +878,6 @@ func prepareReplayableBody(req *http.Request, maxBytes int64) ([]byte, bool, err
 	}
 	if req.ContentLength > maxBytes {
 		return nil, false, nil
-	}
-	if req.GetBody != nil && req.ContentLength >= 0 {
-		// Caller already provides an idempotent replay reader; skip double-buffering.
-		rc, err := req.GetBody()
-		if err == nil {
-			buf, rErr := io.ReadAll(io.LimitReader(rc, maxBytes+1))
-			_ = rc.Close()
-			if rErr == nil && int64(len(buf)) <= maxBytes {
-				return buf, true, nil
-			}
-		}
 	}
 	limited := io.LimitReader(req.Body, maxBytes+1)
 	var buf []byte

@@ -189,7 +189,12 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 			body := newLimitedReadCloser(resp.Body, maxRespBytes)
 
 			if needScrub {
-				if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
+				enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+				skipDecompress := resp.StatusCode == http.StatusNoContent ||
+					resp.StatusCode == http.StatusNotModified ||
+					resp.ContentLength == 0 ||
+					(resp.Request != nil && resp.Request.Method == http.MethodHead)
+				if !skipDecompress && (enc == "gzip" || enc == "x-gzip") {
 					rawBody := body
 					gzr, gzErr := gzip.NewReader(rawBody)
 					if gzErr != nil {
@@ -203,13 +208,18 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 					}}, maxRespBytes)
 					resp.Header.Del("Content-Encoding")
 				}
+			}
+
+			// Wrap drainAwareSSEReader INSIDE scrubbingReadCloser so a drain timeout
+			// never calls scrubbingReadCloser.Close() concurrently with Read().
+			if mtErr == nil && mediaType == "text/event-stream" {
+				body = newDrainAwareSSEReader(body, drainingCh, drainSSEIdle)
+			}
+
+			if needScrub {
 				body = newScrubbingReadCloser(body, lockedSecret.Bytes())
 				resp.Header.Del("Content-Length")
 				resp.ContentLength = -1
-			}
-
-			if mtErr == nil && mediaType == "text/event-stream" {
-				body = newDrainAwareSSEReader(body, drainingCh, drainSSEIdle)
 			}
 
 			resp.Body = body
