@@ -20,7 +20,8 @@ type InternalAuthProxyCmd struct {
 }
 
 func (c *InternalAuthProxyCmd) Run(app *AppContext) error {
-	memguard.CatchInterrupt()
+	// Rely on main.go's signal.NotifyContext for SIGINT/SIGTERM so graceful drain
+	// and deferred memguard.Purge() execute instead of memguard.CatchInterrupt()'s signal.Reset().
 	defer memguard.Purge()
 
 	_, conn, err := loadConfigAndConn(app, c.Conn)
@@ -60,7 +61,6 @@ type InternalRefreshCmd struct {
 }
 
 func (c *InternalRefreshCmd) Run(app *AppContext) error {
-	memguard.CatchInterrupt()
 	defer memguard.Purge()
 
 	if !config.IsValidIdentifier(c.Name) {

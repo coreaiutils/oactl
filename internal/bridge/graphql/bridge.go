@@ -161,12 +161,11 @@ func ValidateQueryOnly(queryDoc string) error {
 		return fmt.Errorf("%w: document contains no operations", ErrQueryOnlyViolation)
 	}
 	for _, op := range doc.Operations {
-		if op == nil || op.Operation != ast.Query {
-			kind := "<nil>"
-			if op != nil {
-				kind = string(op.Operation)
-			}
-			return fmt.Errorf("%w: operation %q has type %q (only query allowed)", ErrQueryOnlyViolation, op.Name, kind)
+		if op == nil {
+			return fmt.Errorf("%w: operation <nil> (only query allowed)", ErrQueryOnlyViolation)
+		}
+		if op.Operation != ast.Query {
+			return fmt.Errorf("%w: operation %q has type %q (only query allowed)", ErrQueryOnlyViolation, op.Name, op.Operation)
 		}
 	}
 	return nil
@@ -419,10 +418,10 @@ func (b *Bridge) executeGraphQL(ctx context.Context, document string, variables 
 	isErr := resp.StatusCode >= 400
 	if !isErr {
 		var envelope struct {
-			Data   any   `json:"data"`
-			Errors []any `json:"errors"`
+			Data   json.RawMessage   `json:"data"`
+			Errors []json.RawMessage `json:"errors"`
 		}
-		if json.Unmarshal(body, &envelope) == nil && len(envelope.Errors) > 0 && envelope.Data == nil {
+		if json.Unmarshal(body, &envelope) == nil && len(envelope.Errors) > 0 && (len(bytes.TrimSpace(envelope.Data)) == 0 || bytes.Equal(bytes.TrimSpace(envelope.Data), []byte("null"))) {
 			isErr = true
 		}
 	}

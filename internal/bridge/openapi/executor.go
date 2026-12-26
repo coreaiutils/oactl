@@ -13,8 +13,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -43,19 +43,19 @@ type IR struct {
 
 // IRTool describes a single compiled OpenAPI operation exposed as an MCP tool.
 type IRTool struct {
-	Name            string         `json:"name"`
-	OperationID     string         `json:"operation_id,omitempty"`
-	Method          string         `json:"method"`
-	Path            string         `json:"path"`
-	Description     string         `json:"description,omitempty"`
-	Tags            []string       `json:"tags,omitempty"`
+	Name            string          `json:"name"`
+	OperationID     string          `json:"operation_id,omitempty"`
+	Method          string          `json:"method"`
+	Path            string          `json:"path"`
+	Description     string          `json:"description,omitempty"`
+	Tags            []string        `json:"tags,omitempty"`
 	InputSchema     json.RawMessage `json:"input_schema"`
-	Parameters      []IRParam      `json:"parameters,omitempty"`
-	BodyContentType string         `json:"body_content_type,omitempty"`
-	BodyRequired    bool           `json:"body_required,omitempty"`
-	BodyArgName     string         `json:"body_arg_name,omitempty"`
-	RequiredScopes  [][]string     `json:"required_scopes,omitempty"`
-	Annotations     IRAnnotations  `json:"annotations"`
+	Parameters      []IRParam       `json:"parameters,omitempty"`
+	BodyContentType string          `json:"body_content_type,omitempty"`
+	BodyRequired    bool            `json:"body_required,omitempty"`
+	BodyArgName     string          `json:"body_arg_name,omitempty"`
+	RequiredScopes  [][]string      `json:"required_scopes,omitempty"`
+	Annotations     IRAnnotations   `json:"annotations"`
 }
 
 // IRParam maps an MCP tool argument to an OpenAPI path, query, or header parameter.
@@ -94,6 +94,9 @@ func LoadIR(path string) (*IR, error) {
 	if err := json.Unmarshal(data, &ir); err != nil {
 		return nil, fmt.Errorf("decode openapi ir %q: %w", path, err)
 	}
+	if ir.Version != "" && ir.Version != IRVersion {
+		return nil, fmt.Errorf("unsupported openapi ir version %q in %q (want %s)", ir.Version, path, IRVersion)
+	}
 	return &ir, nil
 }
 
@@ -121,6 +124,12 @@ type Executor struct {
 	metaPath         string
 	grantedScopes    []string
 	maxResponseBytes int64
+
+	scopeMu        sync.Mutex
+	cachedMetaMod  time.Time
+	cachedMetaSize int64
+	cachedMetaSet  map[string]struct{}
+	staticScopeSet map[string]struct{}
 }
 
 var _ bridge.Bridge = (*Executor)(nil)
@@ -310,20 +319,9 @@ func (e *Executor) checkScopes(tool IRTool) error {
 		return nil
 	}
 
-	granted := e.grantedScopes
-	if len(granted) == 0 && e.metaPath != "" {
-		meta, err := vault.LoadMetaOrEmpty(e.metaPath)
-		if err == nil && len(meta.GrantedScopes) > 0 {
-			granted = meta.GrantedScopes
-		}
-	}
-	if len(granted) == 0 {
+	grantedSet := e.lookupGrantedScopes()
+	if len(grantedSet) == 0 {
 		return nil
-	}
-
-	grantedSet := make(map[string]struct{}, len(granted))
-	for _, s := range granted {
-		grantedSet[s] = struct{}{}
 	}
 
 	for _, reqSet := range tool.RequiredScopes {
@@ -342,6 +340,51 @@ func (e *Executor) checkScopes(tool IRTool) error {
 	needed := strings.Join(tool.RequiredScopes[0], " ")
 	return fmt.Errorf("%w: tool %q requires scope(s) %q; run: oactl login %s --scope %q",
 		ErrInsufficientScope, tool.Name, needed, e.connName, needed)
+}
+
+func (e *Executor) lookupGrantedScopes() map[string]struct{} {
+	if len(e.grantedScopes) > 0 {
+		e.scopeMu.Lock()
+		defer e.scopeMu.Unlock()
+		if e.staticScopeSet == nil {
+			e.staticScopeSet = make(map[string]struct{}, len(e.grantedScopes))
+			for _, s := range e.grantedScopes {
+				e.staticScopeSet[s] = struct{}{}
+			}
+		}
+		return e.staticScopeSet
+	}
+	if e.metaPath == "" {
+		return nil
+	}
+	fi, err := os.Stat(e.metaPath)
+	if err != nil {
+		return nil
+	}
+	e.scopeMu.Lock()
+	defer e.scopeMu.Unlock()
+	if e.cachedMetaSet != nil && fi.ModTime().Equal(e.cachedMetaMod) && fi.Size() == e.cachedMetaSize {
+		return e.cachedMetaSet
+	}
+	meta, err := vault.LoadMetaOrEmpty(e.metaPath)
+	if err != nil {
+		// Do not cache transient read/decode errors as an empty scope set.
+		return nil
+	}
+	if len(meta.GrantedScopes) == 0 {
+		e.cachedMetaMod = fi.ModTime()
+		e.cachedMetaSize = fi.Size()
+		e.cachedMetaSet = map[string]struct{}{}
+		return nil
+	}
+	set := make(map[string]struct{}, len(meta.GrantedScopes))
+	for _, s := range meta.GrantedScopes {
+		set[s] = struct{}{}
+	}
+	e.cachedMetaMod = fi.ModTime()
+	e.cachedMetaSize = fi.Size()
+	e.cachedMetaSet = set
+	return set
 }
 
 func (e *Executor) buildRequest(ctx context.Context, tool IRTool, args map[string]any) (*http.Request, string, error) {
@@ -398,8 +441,9 @@ func (e *Executor) buildRequest(ctx context.Context, tool IRTool, args map[strin
 			if ct == "" {
 				ct = "application/json"
 			}
+			lowerCT := strings.ToLower(ct)
 			switch {
-			case strings.Contains(ct, "x-www-form-urlencoded"):
+			case strings.Contains(lowerCT, "x-www-form-urlencoded"):
 				form := url.Values{}
 				if m, ok := bodyVal.(map[string]any); ok {
 					for k, v := range m {
@@ -410,7 +454,7 @@ func (e *Executor) buildRequest(ctx context.Context, tool IRTool, args map[strin
 				}
 				bodyReader = strings.NewReader(form.Encode())
 				contentType = ct
-			case strings.HasPrefix(ct, "text/"):
+			case strings.HasPrefix(lowerCT, "text/"):
 				bodyReader = strings.NewReader(stringifyValue(bodyVal))
 				contentType = ct
 			default:
@@ -441,8 +485,8 @@ func (e *Executor) buildRequest(ctx context.Context, tool IRTool, args map[strin
 
 // validatePathParam enforces strict rejection of path traversal and encoded slash sequences.
 func validatePathParam(name, val string) error {
-	if val == "" {
-		return fmt.Errorf("%w: %q is empty", ErrPathTraversal, name)
+	if val == "" || val == "." {
+		return fmt.Errorf("%w: %q is empty or dot segment", ErrPathTraversal, name)
 	}
 	lower := strings.ToLower(val)
 	if strings.Contains(val, "..") ||
@@ -493,28 +537,9 @@ func stringifyValue(v any) string {
 }
 
 func mediaTypeOnly(ct string) string {
-	mt := strings.ToLower(strings.TrimSpace(ct))
-	if idx := strings.IndexByte(mt, ';'); idx >= 0 {
-		mt = strings.TrimSpace(mt[:idx])
-	}
-	return mt
+	return bridge.MediaTypeOnly(ct)
 }
 
 func isBinaryContentType(ct string, data []byte) bool {
-	mt := mediaTypeOnly(ct)
-	switch {
-	case strings.HasPrefix(mt, "text/"),
-		mt == "application/json",
-		mt == "application/xml",
-		mt == "application/yaml",
-		mt == "application/x-yaml",
-		mt == "application/javascript",
-		strings.HasSuffix(mt, "+json"),
-		strings.HasSuffix(mt, "+xml"):
-		return false
-	case mt == "":
-		return !utf8.Valid(data) || bytes.ContainsRune(data, 0)
-	default:
-		return true
-	}
+	return !bridge.IsTextPayload(ct, data)
 }

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -178,17 +179,26 @@ func decodeArguments(req *mcp.CallToolRequest) (map[string]any, error) {
 	return args, nil
 }
 
-func isTextPayload(mimeType string, data []byte) bool {
-	mt := strings.ToLower(strings.TrimSpace(mimeType))
+// MediaTypeOnly returns the lowercased MIME media type with any parameters stripped.
+func MediaTypeOnly(ct string) string {
+	mt := strings.ToLower(strings.TrimSpace(ct))
 	if idx := strings.IndexByte(mt, ';'); idx >= 0 {
 		mt = strings.TrimSpace(mt[:idx])
 	}
+	return mt
+}
+
+// IsTextPayload reports whether data with the given MIME type should be returned
+// as text rather than a base64 blob.
+func IsTextPayload(mimeType string, data []byte) bool {
+	mt := MediaTypeOnly(mimeType)
 	switch {
 	case strings.HasPrefix(mt, "text/"),
 		mt == "application/json",
 		mt == "application/yaml",
 		mt == "application/x-yaml",
 		mt == "application/xml",
+		mt == "application/javascript",
 		mt == "application/graphql",
 		strings.HasSuffix(mt, "+json"),
 		strings.HasSuffix(mt, "+xml"):
@@ -198,4 +208,49 @@ func isTextPayload(mimeType string, data []byte) bool {
 	default:
 		return false
 	}
+}
+
+func isTextPayload(mimeType string, data []byte) bool {
+	return IsTextPayload(mimeType, data)
+}
+
+// ToSnakeCase converts CamelCase, kebab-case, dot.case, or path strings into
+// deterministic snake_case, returning "op" if empty and prefixing leading digits with "op_".
+func ToSnakeCase(s string) string {
+	var b strings.Builder
+	runes := []rune(strings.TrimSpace(s))
+	prevUnderscore := true
+
+	for i, r := range runes {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			if !prevUnderscore {
+				b.WriteByte('_')
+				prevUnderscore = true
+			}
+			continue
+		}
+		if unicode.IsUpper(r) {
+			if i > 0 && !prevUnderscore {
+				prev := runes[i-1]
+				nextLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+				if unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextLower) {
+					b.WriteByte('_')
+				}
+			}
+			b.WriteRune(unicode.ToLower(r))
+			prevUnderscore = false
+			continue
+		}
+		b.WriteRune(r)
+		prevUnderscore = false
+	}
+
+	out := strings.Trim(b.String(), "_")
+	if out == "" {
+		return "op"
+	}
+	if first, _ := utf8.DecodeRuneInString(out); unicode.IsDigit(first) {
+		out = "op_" + out
+	}
+	return out
 }

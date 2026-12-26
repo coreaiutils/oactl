@@ -232,6 +232,13 @@ func parseCallbackQuery(q url.Values) (*auth.AuthorizationResult, error) {
 }
 
 func openSystemBrowser(rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("oauth: refusing to open invalid browser URL %q", rawURL)
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return fmt.Errorf("oauth: refusing to open non-http(s) browser URL scheme %q", u.Scheme)
+	}
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":

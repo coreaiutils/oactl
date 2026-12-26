@@ -54,7 +54,7 @@ func (c *LoginCmd) Run(app *AppContext) error {
 			return fmt.Errorf("read client_secret: %w", readErr)
 		}
 		clientSecret = string(secretBytes)
-		zeroBytes(secretBytes)
+		clear(secretBytes)
 	}
 
 	res, err := oauth.Login(app.Ctx, oauth.LoginOptions{
@@ -87,7 +87,7 @@ func (c *LoginCmd) loginStaticSecret(app *AppContext, _ *config.Connection) erro
 	if err != nil {
 		return fmt.Errorf("read secret: %w", err)
 	}
-	defer zeroBytes(secretBytes)
+	defer clear(secretBytes)
 
 	if len(secretBytes) == 0 {
 		return usageErr(errors.New("secret value is empty"))
@@ -97,7 +97,10 @@ func (c *LoginCmd) loginStaticSecret(app *AppContext, _ *config.Connection) erro
 		return err
 	}
 
-	meta, _ := vault.LoadMetaOrEmpty(app.Paths.MetaPath(c.Name))
+	meta, err := vault.LoadMetaOrEmpty(app.Paths.MetaPath(c.Name))
+	if err != nil {
+		return fmt.Errorf("load meta for %q: %w", c.Name, err)
+	}
 	meta.Generation++
 	meta.UpdatedAt = app.now().UTC()
 	meta.InvalidGrantUntil = nil
@@ -167,6 +170,12 @@ func bestEffortRemoteRevoke(app *AppContext, connName string, meta *vault.ConnMe
 	ctx, cancel := context.WithTimeout(app.Ctx, oauth.DefaultRevokeTimeout)
 	defer cancel()
 
+	// Check client_secret once instead of on every token revocation iteration.
+	var clientSecretKey string
+	if csInfo, csErr := app.Store.Info(ctx, vault.ClientSecretKey(connName)); csErr == nil && csInfo != nil && csInfo.IsActive(app.now()) {
+		clientSecretKey = vault.ClientSecretKey(connName)
+	}
+
 	// Check which tokens exist before attempting best-effort revocation.
 	for _, item := range []struct {
 		key  string
@@ -186,8 +195,8 @@ func bestEffortRemoteRevoke(app *AppContext, connName string, meta *vault.ConnMe
 		envMap := map[string]string{
 			"OACTL_REVOKE_TOKEN": item.key,
 		}
-		if csInfo, csErr := app.Store.Info(ctx, vault.ClientSecretKey(connName)); csErr == nil && csInfo != nil && csInfo.IsActive(app.now()) {
-			envMap[oauth.EnvClientSecret] = vault.ClientSecretKey(connName)
+		if clientSecretKey != "" {
+			envMap[oauth.EnvClientSecret] = clientSecretKey
 		}
 		cmd := app.Store.ExecCmd(ctx, envMap, app.SelfBinary, "_internal-refresh", "--revoke-only", "--token-hint", item.hint, connName)
 		if out, err := cmd.CombinedOutput(); err != nil {
@@ -264,13 +273,16 @@ func runLockedRefresh(app *AppContext, connName string, force bool) (int64, erro
 		if strings.Contains(strings.ToLower(msg), "invalid_grant") {
 			return 0, authErr(fmt.Errorf("refresh failed for %q (invalid_grant): run `oactl login %s`", connName, connName))
 		}
-		if strings.Contains(strings.ToLower(msg), "not found") {
+		if vault.IsNotFoundMessage(msg) {
 			return 0, authErr(fmt.Errorf("no refresh token stored for %q: run `oactl login %s`", connName, connName))
 		}
 		return 0, fmt.Errorf("refresh %q failed: %w (%s)", connName, err, msg)
 	}
 
-	meta, _ := vault.LoadMetaOrEmpty(app.Paths.MetaPath(connName))
+	meta, err := vault.LoadMetaOrEmpty(app.Paths.MetaPath(connName))
+	if err != nil || meta == nil {
+		return 0, nil
+	}
 	return meta.Generation, nil
 }
 
@@ -284,10 +296,4 @@ func readSecretLine(r io.Reader) ([]byte, error) {
 		return nil, err
 	}
 	return bytes.TrimSpace(line), nil
-}
-
-func zeroBytes(b []byte) {
-	for i := range b {
-		b[i] = 0
-	}
 }

@@ -164,7 +164,7 @@ func LoadSchema(ctx context.Context, opts LoadOptions) (*LoadedSchema, error) {
 	}
 
 	if cacheFile != "" && !fromCache {
-		if err := writeFileAtomic(cacheFile, []byte(sdl), 0o600); err != nil {
+		if err := config.WriteFileAtomic(cacheFile, []byte(sdl), 0o600); err != nil {
 			return nil, fmt.Errorf("cache graphql sdl %q: %w", opts.ConnName, err)
 		}
 	}
@@ -383,7 +383,7 @@ func IntrospectionToSDL(raw []byte) (string, error) {
 							b.WriteString(", ")
 						}
 						fmt.Fprintf(&b, "%s: %s", arg.Name, formatTypeRef(&arg.Type))
-						if arg.DefaultValue != nil {
+						if arg.DefaultValue != nil && strings.TrimSpace(*arg.DefaultValue) != "" {
 							fmt.Fprintf(&b, " = %s", *arg.DefaultValue)
 						}
 					}
@@ -406,13 +406,17 @@ func IntrospectionToSDL(raw []byte) (string, error) {
 			for _, f := range t.InputFields {
 				writeDescription(&b, f.Description, "  ")
 				fmt.Fprintf(&b, "  %s: %s", f.Name, formatTypeRef(&f.Type))
-				if f.DefaultValue != nil {
+				if f.DefaultValue != nil && strings.TrimSpace(*f.DefaultValue) != "" {
 					fmt.Fprintf(&b, " = %s", *f.DefaultValue)
 				}
 				b.WriteByte('\n')
 			}
 			b.WriteString("}\n\n")
 		case "ENUM":
+			if len(t.EnumValues) == 0 {
+				fmt.Fprintf(&b, "enum %s\n\n", t.Name)
+				continue
+			}
 			fmt.Fprintf(&b, "enum %s {\n", t.Name)
 			for _, v := range t.EnumValues {
 				writeDescription(&b, v.Description, "  ")
@@ -464,6 +468,12 @@ func writeDescription(b *strings.Builder, desc, indent string) {
 		return
 	}
 	escaped := strings.ReplaceAll(desc, `"""`, `\"""`)
+	if strings.HasSuffix(escaped, `\`) {
+		escaped += " "
+	}
+	if strings.HasSuffix(escaped, `"`) {
+		escaped += " "
+	}
 	fmt.Fprintf(b, "%s\"\"\"%s\"\"\"\n", indent, escaped)
 }
 
@@ -475,43 +485,4 @@ func writeDeprecated(b *strings.Builder, reason string) {
 	}
 	q, _ := json.Marshal(reason)
 	fmt.Fprintf(b, " @deprecated(reason: %s)", string(q))
-}
-
-func writeFileAtomic(target string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(target)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create dir %q: %w", dir, err)
-	}
-	tmp, err := os.CreateTemp(dir, ".oactl-gql-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp file: %w", err)
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, target); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
 }

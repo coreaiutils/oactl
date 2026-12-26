@@ -79,10 +79,19 @@ func (c *AddCmd) Run(app *AppContext) error {
 		MaxResponseBytes: c.MaxResponseBytes,
 	}
 
-	if c.AuthType != config.AuthNone || c.Issuer != "" || c.ClientID != "" || len(c.Scopes) > 0 || c.Flow != "" {
+	if c.AuthType != config.AuthNone || c.Issuer != "" || c.ClientID != "" || c.ClientMetadataURL != "" || len(c.Scopes) > 0 || c.Flow != "" || c.Resource != "" || c.APIKeyIn != "" || c.APIKeyName != "" || c.BasicUsername != "" {
 		authType := c.AuthType
-		if authType == config.AuthNone && (c.Issuer != "" || c.ClientID != "" || len(c.Scopes) > 0) {
-			authType = config.AuthOAuth2
+		if authType == config.AuthNone {
+			switch {
+			case c.Issuer != "" || c.ClientID != "" || c.ClientMetadataURL != "" || len(c.Scopes) > 0 || c.Resource != "":
+				authType = config.AuthOAuth2
+			case c.APIKeyIn != "" || c.APIKeyName != "" || strings.TrimSpace(c.Flow) == config.FlowAPIKey:
+				authType = config.AuthAPIKey
+			case c.BasicUsername != "":
+				authType = config.AuthBasic
+			case strings.TrimSpace(c.Flow) != "":
+				authType = config.AuthOAuth2
+			}
 		}
 		conn.Auth = &config.AuthConfig{
 			Type:              authType,

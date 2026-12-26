@@ -1,14 +1,14 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -70,7 +70,8 @@ func (c *DoctorCmd) Run(app *AppContext) error {
 		}
 	}
 
-	// 2. Validate keyring / D-Bus health via `opq list --json`.
+	// 2. Validate keyring / D-Bus health via `opq list --json` (also reused for per-connection status).
+	var preloadedSecrets map[string]vault.SecretInfo
 	listCtx, listCancel := context.WithTimeout(app.Ctx, 5*time.Second)
 	secrets, listErr := app.Store.List(listCtx, "oactl.")
 	listCancel()
@@ -81,6 +82,7 @@ func (c *DoctorCmd) Run(app *AppContext) error {
 		}
 		add("keyring_health", "fail", fmt.Sprintf("opq list failed: %v%s", listErr, dbusHint))
 	} else {
+		preloadedSecrets = indexSecrets(secrets)
 		add("keyring_health", "ok", fmt.Sprintf("opq keyring accessible (%d oactl.* secret(s))", len(secrets)))
 	}
 
@@ -116,16 +118,20 @@ func (c *DoctorCmd) Run(app *AppContext) error {
 
 	// 6. Validate per-connection tokens, caches, and optional --live checks.
 	if cfg != nil {
-		names := make([]string, 0, len(cfg.Connections))
-		for k := range cfg.Connections {
-			names = append(names, k)
-		}
-		sort.Strings(names)
+		names := slices.Sorted(maps.Keys(cfg.Connections))
 
 		now := app.now()
 		for _, name := range names {
 			conn := cfg.Connections[name]
-			st := inspectConnectionStatus(app, name, conn, now)
+			var st connectionStatus
+			if listErr != nil {
+				st = connectionStatus{Name: name, Kind: conn.Kind, URL: conn.URL, AuthType: conn.EffectiveAuthType(), TokenStatus: "error"}
+				if st.AuthType == config.AuthNone {
+					st.TokenStatus = "none"
+				}
+			} else {
+				st = inspectConnectionStatus(app, name, conn, now, preloadedSecrets)
+			}
 			switch st.TokenStatus {
 			case "none", "active":
 				add("token:"+name, "ok", fmt.Sprintf("auth=%s status=%s", st.AuthType, st.TokenStatus))
@@ -185,11 +191,9 @@ func (c *DoctorCmd) Run(app *AppContext) error {
 			return err
 		}
 	} else {
-		var buf bytes.Buffer
 		for _, chk := range report.Checks {
-			fmt.Fprintf(&buf, "[%-4s] %-24s %s\n", strings.ToUpper(chk.Status), chk.Name, chk.Message)
+			fmt.Fprintf(app.Stdout, "[%-4s] %-24s %s\n", strings.ToUpper(chk.Status), chk.Name, chk.Message)
 		}
-		_, _ = app.Stdout.Write(buf.Bytes())
 	}
 
 	if !report.OK {

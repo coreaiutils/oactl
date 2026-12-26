@@ -70,10 +70,15 @@ func (c *ExportMCPGWCmd) Run(app *AppContext) error {
 		if err := mcpgw.WriteManifest(manifestPath, names, opts); err != nil {
 			return err
 		}
-		fmt.Fprintf(app.Stdout, "updated %s with %d connection(s): %s\n", manifestPath, len(names), strings.Join(names, ", "))
+		if c.Stdout {
+			fmt.Fprintf(app.Stdout, "updated %s with %d connection(s): %s\n", manifestPath, len(names), strings.Join(names, ", "))
+		}
 		return nil
 	}
 
+	if !c.Stdout {
+		return nil
+	}
 	rendered, err := mcpgw.RenderYAML(names, opts)
 	if err != nil {
 		return err

@@ -9,16 +9,15 @@ import (
 	"net/http"
 	"os"
 	"path"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/pb33f/libopenapi"
 	"github.com/pb33f/libopenapi/datamodel/high/base"
 	v3 "github.com/pb33f/libopenapi/datamodel/high/v3"
 
+	"github.com/coreaiutils/oactl/internal/bridge"
 	"github.com/coreaiutils/oactl/internal/config"
 )
 
@@ -69,7 +68,7 @@ func Compile(ctx context.Context, opts CompileOptions) (*IR, error) {
 		}
 		// Persist raw spec separately for on-demand openapi://<conn>/spec resource reads
 		// without bloating the hot-path IR JSON.
-		_ = writeFileAtomic(SpecCachePath(opts.CatalogDir, opts.ConnName), raw, 0o600)
+		_ = config.WriteFileAtomic(SpecCachePath(opts.CatalogDir, opts.ConnName), raw, 0o600)
 	}
 	return ir, nil
 }
@@ -110,6 +109,7 @@ func CompileBytes(connName string, conn *config.Connection, specBytes []byte) (*
 	}
 
 	filters := newCompileFilters(conn)
+	sc := newSchemaCompiler()
 	var candidates []IRTool
 
 	if model.Paths != nil && model.Paths.PathItems != nil {
@@ -145,7 +145,7 @@ func CompileBytes(connName string, conn *config.Connection, specBytes []byte) (*
 					continue
 				}
 
-				tool := compileOperation(method, pathStr, toolName, pathItem, op, model.Security, filters.isReadOnlyOverride(op.OperationId, toolName))
+				tool := compileOperation(method, pathStr, toolName, pathItem, op, model.Security, filters.isReadOnlyOverride(op.OperationId, toolName), sc)
 				candidates = append(candidates, tool)
 			}
 		}
@@ -162,15 +162,22 @@ func CompileBytes(connName string, conn *config.Connection, specBytes []byte) (*
 		return candidates[i].Path < candidates[j].Path
 	})
 
-	// Deduplicate any colliding tool names deterministically.
-	seenNames := make(map[string]int, len(candidates))
+	// Deduplicate any colliding tool names deterministically, recording suffixed names
+	// so inputs like ["foo", "foo", "foo_2"] never produce duplicate "foo_2" tools.
+	seenNames := make(map[string]bool, len(candidates))
 	for i := range candidates {
 		name := candidates[i].Name
-		if count, exists := seenNames[name]; exists {
-			seenNames[name] = count + 1
-			candidates[i].Name = fmt.Sprintf("%s_%d", name, count+1)
-		} else {
-			seenNames[name] = 1
+		if !seenNames[name] {
+			seenNames[name] = true
+			continue
+		}
+		for suffix := 2; ; suffix++ {
+			cand := fmt.Sprintf("%s_%d", name, suffix)
+			if !seenNames[cand] {
+				seenNames[cand] = true
+				candidates[i].Name = cand
+				break
+			}
 		}
 	}
 
@@ -196,13 +203,16 @@ func compileOperation(
 	op *v3.Operation,
 	globalSecurity []*base.SecurityRequirement,
 	readOnlyOverride bool,
+	sc *schemaCompiler,
 ) IRTool {
+	sc.resetOp()
 	desc := strings.TrimSpace(op.Summary)
-	if op.Description != "" && op.Description != desc {
+	opDesc := strings.TrimSpace(op.Description)
+	if opDesc != "" && opDesc != desc {
 		if desc != "" {
-			desc += "\n\n" + strings.TrimSpace(op.Description)
+			desc += "\n\n" + opDesc
 		} else {
-			desc = strings.TrimSpace(op.Description)
+			desc = opDesc
 		}
 	}
 	if desc == "" {
@@ -236,12 +246,13 @@ func compileOperation(
 			Required: isReq,
 		})
 
-		paramSchema := resolveSchemaProxy(p.Schema, 0, map[string]bool{})
-		if len(paramSchema) == 0 {
+		paramSchema, _, _ := sc.resolveSchemaProxy(p.Schema, 0, map[string]bool{})
+		if paramSchema == nil {
 			paramSchema = map[string]any{"type": "string"}
 		}
 		if p.Description != "" {
 			if _, exists := paramSchema["description"]; !exists {
+				paramSchema = cloneShallowMap(paramSchema)
 				paramSchema["description"] = strings.TrimSpace(p.Description)
 			}
 		}
@@ -263,12 +274,13 @@ func compileOperation(
 			bodyArgName = sanitizeArgName("body", usedArgNames)
 			usedArgNames[bodyArgName] = true
 
-			bodySchema := resolveSchemaProxy(mt.Schema, 0, map[string]bool{})
-			if len(bodySchema) == 0 {
+			bodySchema, _, _ := sc.resolveSchemaProxy(mt.Schema, 0, map[string]bool{})
+			if bodySchema == nil {
 				bodySchema = map[string]any{"type": "object"}
 			}
 			if op.RequestBody.Description != "" {
 				if _, exists := bodySchema["description"]; !exists {
+					bodySchema = cloneShallowMap(bodySchema)
 					bodySchema["description"] = strings.TrimSpace(op.RequestBody.Description)
 				}
 			}
@@ -287,6 +299,9 @@ func compileOperation(
 	}
 	if len(required) > 0 {
 		inputSchema["required"] = required
+	}
+	if len(sc.defs) > 0 {
+		inputSchema["$defs"] = sc.defs
 	}
 	rawInputSchema, _ := json.Marshal(inputSchema)
 
@@ -349,7 +364,7 @@ func mergeParameters(pathParams, opParams []*v3.Parameter) []*v3.Parameter {
 		if p == nil {
 			continue
 		}
-		k := key{p.Name, strings.ToLower(p.In)}
+		k := key{p.Name, strings.ToLower(strings.TrimSpace(p.In))}
 		idx[k] = len(out)
 		out = append(out, p)
 	}
@@ -357,7 +372,7 @@ func mergeParameters(pathParams, opParams []*v3.Parameter) []*v3.Parameter {
 		if p == nil {
 			continue
 		}
-		k := key{p.Name, strings.ToLower(p.In)}
+		k := key{p.Name, strings.ToLower(strings.TrimSpace(p.In))}
 		if pos, exists := idx[k]; exists {
 			out[pos] = p
 		} else {
@@ -383,6 +398,18 @@ func pickRequestBodyMediaType(rb *v3.RequestBody) (string, *v3.MediaType) {
 			return ct, mt
 		}
 	}
+	for _, ct := range preferred {
+		for k, mt := range rb.Content.FromOldest() {
+			if mt != nil && bridge.MediaTypeOnly(k) == ct {
+				return k, mt
+			}
+		}
+	}
+	for k, mt := range rb.Content.FromOldest() {
+		if mt != nil && strings.HasSuffix(bridge.MediaTypeOnly(k), "+json") {
+			return k, mt
+		}
+	}
 	for ct, mt := range rb.Content.FromOldest() {
 		if mt != nil {
 			return ct, mt
@@ -398,30 +425,120 @@ func extractScopes(opSec, globalSec []*base.SecurityRequirement) [][]string {
 	}
 	var out [][]string
 	for _, req := range reqs {
-		if req == nil || req.Requirements == nil {
-			continue
+		if req == nil || req.Requirements == nil || req.Requirements.Len() == 0 {
+			// Empty security requirement object {} explicitly permits anonymous access.
+			return nil
 		}
 		var set []string
 		for _, scopes := range req.Requirements.FromOldest() {
 			set = append(set, scopes...)
 		}
-		if len(set) > 0 {
-			sort.Strings(set)
-			out = append(out, set)
+		if len(set) == 0 {
+			// Scheme requiring zero scopes (e.g., apiKey: []) satisfies the OR-alternative.
+			return nil
 		}
+		sort.Strings(set)
+		out = append(out, set)
 	}
 	return out
 }
 
-func resolveSchemaProxy(sp *base.SchemaProxy, depth int, visited map[string]bool) map[string]any {
+func cloneShallowMap(in map[string]any) map[string]any {
+	out := make(map[string]any, len(in)+1)
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+type cachedSchema struct {
+	schema map[string]any
+	deps   []string
+}
+
+type schemaCompiler struct {
+	memo      map[string]cachedSchema
+	defNames  map[string]string
+	usedNames map[string]bool
+	defs      map[string]any
+}
+
+func newSchemaCompiler() *schemaCompiler {
+	return &schemaCompiler{
+		memo:      make(map[string]cachedSchema),
+		defNames:  make(map[string]string),
+		usedNames: make(map[string]bool),
+	}
+}
+
+func (sc *schemaCompiler) resetOp() {
+	sc.defs = make(map[string]any)
+}
+
+func (sc *schemaCompiler) defNameFor(ref string) string {
+	if name, ok := sc.defNames[ref]; ok {
+		return name
+	}
+	rawName := ref
+	if idx := strings.LastIndexByte(ref, '/'); idx >= 0 && idx+1 < len(ref) {
+		rawName = ref[idx+1:]
+	}
+	baseName := sanitizeDefName(rawName)
+	name := baseName
+	if sc.usedNames[name] {
+		for suffix := 2; ; suffix++ {
+			cand := fmt.Sprintf("%s_%d", baseName, suffix)
+			if !sc.usedNames[cand] {
+				name = cand
+				break
+			}
+		}
+	}
+	sc.usedNames[name] = true
+	sc.defNames[ref] = name
+	return name
+}
+
+func sanitizeDefName(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		isSafe := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+		if isSafe {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := strings.Trim(b.String(), "_")
+	if out == "" {
+		return "def"
+	}
+	return out
+}
+
+func (sc *schemaCompiler) includeCachedDeps(deps []string) {
+	for _, depRef := range deps {
+		depName := sc.defNameFor(depRef)
+		if _, exists := sc.defs[depName]; exists {
+			continue
+		}
+		if c, ok := sc.memo[depRef]; ok {
+			sc.defs[depName] = c.schema
+		}
+	}
+}
+
+func (sc *schemaCompiler) resolveSchemaProxy(sp *base.SchemaProxy, depth int, visited map[string]bool) (map[string]any, bool, []string) {
 	if sp == nil {
-		return nil
+		return nil, true, nil
 	}
 	if depth >= MaxRefDepth {
 		return map[string]any{
 			"type":        "object",
 			"description": "schema depth limit reached",
-		}
+		}, false, nil
 	}
 
 	ref := sp.GetReference()
@@ -430,24 +547,61 @@ func resolveSchemaProxy(sp *base.SchemaProxy, depth int, visited map[string]bool
 			return map[string]any{
 				"type":        "object",
 				"description": fmt.Sprintf("cyclic reference to %s", ref),
-			}
+			}, false, nil
 		}
-		visited = cloneVisited(visited)
+		if cached, ok := sc.memo[ref]; ok {
+			if depth > 0 {
+				defName := sc.defNameFor(ref)
+				sc.defs[defName] = cached.schema
+				sc.includeCachedDeps(cached.deps)
+				deps := append([]string{ref}, cached.deps...)
+				return map[string]any{"$ref": "#/$defs/" + defName}, true, deps
+			}
+			sc.includeCachedDeps(cached.deps)
+			return cached.schema, true, cached.deps
+		}
 		visited[ref] = true
+		defer delete(visited, ref)
 	}
 
 	schema := sp.Schema()
 	if schema == nil {
-		return nil
+		return nil, true, nil
 	}
-	return resolveSchema(schema, depth+1, visited)
+	out, cacheable, deps := sc.resolveSchema(schema, depth+1, visited)
+	// Only hoist cacheable (cycle-free, within-depth) schemas into shared $defs so
+	// mutually recursive sibling refs (e.g. A->B->A and B->A->B) never overwrite each other.
+	if ref != "" && out != nil && cacheable {
+		sc.memo[ref] = cachedSchema{schema: out, deps: deps}
+		if depth > 0 {
+			defName := sc.defNameFor(ref)
+			sc.defs[defName] = out
+			allDeps := append([]string{ref}, deps...)
+			return map[string]any{"$ref": "#/$defs/" + defName}, true, allDeps
+		}
+	}
+	return out, cacheable, deps
 }
 
-func resolveSchema(s *base.Schema, depth int, visited map[string]bool) map[string]any {
+func (sc *schemaCompiler) resolveSchema(s *base.Schema, depth int, visited map[string]bool) (map[string]any, bool, []string) {
 	if s == nil {
-		return nil
+		return nil, true, nil
 	}
 	out := make(map[string]any)
+	cacheable := true
+	var deps []string
+	var seenDep map[string]bool
+	addDeps := func(sub []string) {
+		for _, d := range sub {
+			if seenDep == nil {
+				seenDep = make(map[string]bool, len(sub))
+			}
+			if !seenDep[d] {
+				seenDep[d] = true
+				deps = append(deps, d)
+			}
+		}
+	}
 
 	// Handle OpenAPI 3.0 nullable and 3.1 type arrays.
 	types := make([]string, 0, len(s.Type))
@@ -533,7 +687,12 @@ func resolveSchema(s *base.Schema, depth int, visited map[string]bool) map[strin
 	if s.Properties != nil && s.Properties.Len() > 0 {
 		props := make(map[string]any, s.Properties.Len())
 		for k, propProxy := range s.Properties.FromOldest() {
-			if resolved := resolveSchemaProxy(propProxy, depth, visited); len(resolved) > 0 {
+			resolved, ok, subDeps := sc.resolveSchemaProxy(propProxy, depth, visited)
+			if !ok {
+				cacheable = false
+			}
+			addDeps(subDeps)
+			if resolved != nil {
 				props[k] = resolved
 			}
 		}
@@ -552,14 +711,24 @@ func resolveSchema(s *base.Schema, depth int, visited map[string]bool) map[strin
 	}
 
 	if s.Items != nil && s.Items.IsA() && s.Items.A != nil {
-		if itemSchema := resolveSchemaProxy(s.Items.A, depth, visited); len(itemSchema) > 0 {
+		itemSchema, ok, subDeps := sc.resolveSchemaProxy(s.Items.A, depth, visited)
+		if !ok {
+			cacheable = false
+		}
+		addDeps(subDeps)
+		if itemSchema != nil {
 			out["items"] = itemSchema
 		}
 	}
 
 	if s.AdditionalProperties != nil {
 		if s.AdditionalProperties.IsA() && s.AdditionalProperties.A != nil {
-			if addSchema := resolveSchemaProxy(s.AdditionalProperties.A, depth, visited); len(addSchema) > 0 {
+			addSchema, ok, subDeps := sc.resolveSchemaProxy(s.AdditionalProperties.A, depth, visited)
+			if !ok {
+				cacheable = false
+			}
+			addDeps(subDeps)
+			if addSchema != nil {
 				out["additionalProperties"] = addSchema
 			}
 		} else if s.AdditionalProperties.IsB() {
@@ -567,49 +736,34 @@ func resolveSchema(s *base.Schema, depth int, visited map[string]bool) map[strin
 		}
 	}
 
-	if len(s.AllOf) > 0 {
-		allOf := make([]any, 0, len(s.AllOf))
-		for _, sub := range s.AllOf {
-			if resolved := resolveSchemaProxy(sub, depth, visited); len(resolved) > 0 {
-				allOf = append(allOf, resolved)
+	for _, kw := range []struct {
+		name string
+		list []*base.SchemaProxy
+	}{
+		{"allOf", s.AllOf},
+		{"oneOf", s.OneOf},
+		{"anyOf", s.AnyOf},
+	} {
+		if len(kw.list) == 0 {
+			continue
+		}
+		items := make([]any, 0, len(kw.list))
+		for _, sub := range kw.list {
+			resolved, ok, subDeps := sc.resolveSchemaProxy(sub, depth, visited)
+			if !ok {
+				cacheable = false
+			}
+			addDeps(subDeps)
+			if resolved != nil {
+				items = append(items, resolved)
 			}
 		}
-		if len(allOf) > 0 {
-			out["allOf"] = allOf
-		}
-	}
-	if len(s.OneOf) > 0 {
-		oneOf := make([]any, 0, len(s.OneOf))
-		for _, sub := range s.OneOf {
-			if resolved := resolveSchemaProxy(sub, depth, visited); len(resolved) > 0 {
-				oneOf = append(oneOf, resolved)
-			}
-		}
-		if len(oneOf) > 0 {
-			out["oneOf"] = oneOf
-		}
-	}
-	if len(s.AnyOf) > 0 {
-		anyOf := make([]any, 0, len(s.AnyOf))
-		for _, sub := range s.AnyOf {
-			if resolved := resolveSchemaProxy(sub, depth, visited); len(resolved) > 0 {
-				anyOf = append(anyOf, resolved)
-			}
-		}
-		if len(anyOf) > 0 {
-			out["anyOf"] = anyOf
+		if len(items) > 0 {
+			out[kw.name] = items
 		}
 	}
 
-	return out
-}
-
-func cloneVisited(in map[string]bool) map[string]bool {
-	out := make(map[string]bool, len(in)+1)
-	for k, v := range in {
-		out[k] = v
-	}
-	return out
+	return out, cacheable, deps
 }
 
 func loadSpecBytes(ctx context.Context, specSource string, httpClient *http.Client) ([]byte, error) {
@@ -661,46 +815,7 @@ func SaveIR(path string, ir *IR) error {
 	if err != nil {
 		return fmt.Errorf("marshal openapi ir: %w", err)
 	}
-	return writeFileAtomic(path, data, 0o600)
-}
-
-func writeFileAtomic(target string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(target)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create dir %q: %w", dir, err)
-	}
-	tmp, err := os.CreateTemp(dir, ".oactl-openapi-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp file: %w", err)
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, target); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return config.WriteFileAtomic(path, data, 0o600)
 }
 
 type compileFilters struct {
@@ -851,11 +966,11 @@ func isSupportedHTTPMethod(method string) bool {
 
 func deriveToolName(operationID, method, pathStr string) string {
 	if strings.TrimSpace(operationID) != "" {
-		return toSnakeCase(operationID)
+		return bridge.ToSnakeCase(operationID)
 	}
 	// Build deterministic snake_case from method + path segments.
 	raw := strings.ToLower(method) + "_" + pathStr
-	return toSnakeCase(raw)
+	return bridge.ToSnakeCase(raw)
 }
 
 func sanitizeArgName(name string, used map[string]bool) string {
@@ -872,44 +987,4 @@ func sanitizeArgName(name string, used map[string]bool) string {
 			return cand
 		}
 	}
-}
-
-// toSnakeCase converts CamelCase, kebab-case, dot.case, or path strings into deterministic snake_case.
-func toSnakeCase(s string) string {
-	var b strings.Builder
-	runes := []rune(strings.TrimSpace(s))
-	prevUnderscore := true
-
-	for i, r := range runes {
-		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
-			if !prevUnderscore {
-				b.WriteByte('_')
-				prevUnderscore = true
-			}
-			continue
-		}
-		if unicode.IsUpper(r) {
-			if i > 0 && !prevUnderscore {
-				prev := runes[i-1]
-				nextLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
-				if unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextLower) {
-					b.WriteByte('_')
-				}
-			}
-			b.WriteRune(unicode.ToLower(r))
-			prevUnderscore = false
-			continue
-		}
-		b.WriteRune(r)
-		prevUnderscore = false
-	}
-
-	out := strings.Trim(b.String(), "_")
-	if out == "" {
-		return "op"
-	}
-	if unicode.IsDigit(rune(out[0])) {
-		out = "op_" + out
-	}
-	return out
 }
