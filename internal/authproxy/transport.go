@@ -132,7 +132,8 @@ type proxyHandle struct {
 	generation int64
 	expiresAt  *time.Time
 	proc       ProxyProcess
-	doneCh     chan error
+	done       chan struct{}
+	exitErr    atomic.Pointer[error]
 	client     *http.Client
 	transport  *http.Transport
 	stopOnce   sync.Once
@@ -148,10 +149,10 @@ func (h *proxyHandle) stop(drainTimeout time.Duration) {
 			timer := time.NewTimer(drainTimeout)
 			defer timer.Stop()
 			select {
-			case <-h.doneCh:
+			case <-h.done:
 			case <-timer.C:
 				_ = h.proc.Kill()
-				<-h.doneCh
+				<-h.done
 			}
 		}
 		if h.transport != nil {
@@ -168,11 +169,18 @@ func (h *proxyHandle) isDead() bool {
 		return true
 	}
 	select {
-	case <-h.doneCh:
+	case <-h.done:
 		return true
 	default:
 		return false
 	}
+}
+
+func (h *proxyHandle) waitErr() error {
+	if p := h.exitErr.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 // AuthTransport is an http.RoundTripper that lazily supervises an isolated
@@ -183,6 +191,8 @@ type AuthTransport struct {
 	targetURL *url.URL
 	direct    *http.Transport
 
+	mu       sync.Mutex
+	closed   bool
 	current  atomic.Pointer[proxyHandle]
 	spawnSeq atomic.Int64
 	startSF  singleflight.Group
@@ -268,9 +278,13 @@ func (t *AuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 
-	replayBody, replayable, err := prepareReplayableBody(req, t.cfg.MaxReplayBodyBytes)
-	if err != nil {
-		return nil, err
+	var replayBody []byte
+	replayable := false
+	if authType == config.AuthOAuth2 {
+		replayBody, replayable, err = prepareReplayableBody(req, t.cfg.MaxReplayBodyBytes)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	resp, err := t.doViaProxy(handle, req, replayBody, replayable)
@@ -279,12 +293,10 @@ func (t *AuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	// Never retry 403 insufficient_scope; return structured error with remediation.
+	if scopeErr := t.checkForbiddenScope(resp); scopeErr != nil {
+		return nil, scopeErr
+	}
 	if resp.StatusCode == http.StatusForbidden {
-		if scopeErr := parseInsufficientScopeError(t.cfg.ConnName, resp); scopeErr != nil {
-			_, _ = io.Copy(io.Discard, resp.Body)
-			_ = resp.Body.Close()
-			return nil, scopeErr
-		}
 		return resp, nil
 	}
 
@@ -301,17 +313,25 @@ func (t *AuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if retryErr != nil {
 			return nil, retryErr
 		}
-		if retryResp.StatusCode == http.StatusForbidden {
-			if scopeErr := parseInsufficientScopeError(t.cfg.ConnName, retryResp); scopeErr != nil {
-				_, _ = io.Copy(io.Discard, retryResp.Body)
-				_ = retryResp.Body.Close()
-				return nil, scopeErr
-			}
+		if scopeErr := t.checkForbiddenScope(retryResp); scopeErr != nil {
+			return nil, scopeErr
 		}
 		return retryResp, nil
 	}
 
 	return resp, nil
+}
+
+func (t *AuthTransport) checkForbiddenScope(resp *http.Response) error {
+	if resp.StatusCode != http.StatusForbidden {
+		return nil
+	}
+	if scopeErr := parseInsufficientScopeError(t.cfg.ConnName, resp); scopeErr != nil {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return scopeErr
+	}
+	return nil
 }
 
 // SwapToNewProxy triggers an explicit refresh-and-swap (used by tests or forced refresh).
@@ -334,7 +354,10 @@ func (t *AuthTransport) CurrentGeneration() int64 {
 
 // Close terminates the active _auth-proxy and waits for any draining proxies to exit.
 func (t *AuthTransport) Close() error {
+	t.mu.Lock()
+	t.closed = true
 	old := t.current.Swap(nil)
+	t.mu.Unlock()
 	if old != nil {
 		old.stop(t.cfg.DrainHTTPTimeout)
 	}
@@ -343,6 +366,37 @@ func (t *AuthTransport) Close() error {
 		t.direct.CloseIdleConnections()
 	}
 	return nil
+}
+
+func (t *AuthTransport) installHandle(h *proxyHandle, onlyIfNewer bool) (installed *proxyHandle, err error) {
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		h.stop(t.cfg.DrainHTTPTimeout)
+		return nil, errors.New("authproxy: transport is closed")
+	}
+	cur := t.current.Load()
+	if onlyIfNewer && cur != nil && !cur.isDead() && cur.generation >= h.generation {
+		t.mu.Unlock()
+		h.stop(t.cfg.DrainHTTPTimeout)
+		return cur, nil
+	}
+	old := t.current.Swap(h)
+	t.mu.Unlock()
+	if old != nil && old != h {
+		t.draining.Go(func() {
+			old.stop(t.cfg.DrainHTTPTimeout)
+		})
+	}
+	return h, nil
+}
+
+func (t *AuthTransport) invalidGrantErr() error {
+	return &AuthRequiredError{
+		ConnName: t.cfg.ConnName,
+		Reason:   "invalid_grant cooldown active",
+		Err:      ErrInvalidGrant,
+	}
 }
 
 func (t *AuthTransport) roundTripDirect(req *http.Request) (*http.Response, error) {
@@ -369,6 +423,8 @@ func (t *AuthTransport) ensureProxy(ctx context.Context) (*proxyHandle, error) {
 			return h, nil
 		}
 
+		// Isolate shared startup/refresh from the first caller's cancellation deadline.
+		sfCtx := context.WithoutCancel(ctx)
 		now := t.cfg.Now()
 		authType := t.cfg.Conn.EffectiveAuthType()
 		var expiresAt *time.Time
@@ -381,18 +437,14 @@ func (t *AuthTransport) ensureProxy(ctx context.Context) (*proxyHandle, error) {
 
 		if t.cfg.Store != nil {
 			secretKey := t.secretKeyForAuth()
-			info, infoErr := t.cfg.Store.Info(ctx, secretKey)
+			info, infoErr := t.cfg.Store.Info(sfCtx, secretKey)
 			if authType == config.AuthOAuth2 {
 				needsRefresh := infoErr != nil || info == nil || !info.IsActive(now) || info.ExpiresWithin(now, t.cfg.ProactiveRefreshWindow)
 				if needsRefresh {
 					if meta != nil && meta.InInvalidGrantCooldown(now) {
-						return nil, &AuthRequiredError{
-							ConnName: t.cfg.ConnName,
-							Reason:   "invalid_grant cooldown active",
-							Err:      ErrInvalidGrant,
-						}
+						return nil, t.invalidGrantErr()
 					}
-					if _, refErr := t.refreshLocked(ctx, gen); refErr != nil {
+					if _, refErr := t.refreshLocked(sfCtx, gen); refErr != nil {
 						if infoErr != nil || info == nil || !info.IsActive(now) {
 							return nil, refErr
 						}
@@ -401,7 +453,7 @@ func (t *AuthTransport) ensureProxy(ctx context.Context) (*proxyHandle, error) {
 						if refreshedMeta, mErr := vault.LoadMetaOrEmpty(t.cfg.Paths.MetaPath(t.cfg.ConnName)); mErr == nil && refreshedMeta != nil {
 							gen = refreshedMeta.Generation
 						}
-						info, infoErr = t.cfg.Store.Info(ctx, secretKey)
+						info, infoErr = t.cfg.Store.Info(sfCtx, secretKey)
 					}
 				}
 			}
@@ -426,12 +478,11 @@ func (t *AuthTransport) ensureProxy(ctx context.Context) (*proxyHandle, error) {
 			expiresAt = info.ExpiresAt
 		}
 
-		h, err := t.startProxyHandle(ctx, gen, expiresAt)
+		h, err := t.startProxyHandle(sfCtx, gen, expiresAt)
 		if err != nil {
 			return nil, err
 		}
-		t.current.Store(h)
-		return h, nil
+		return t.installHandle(h, true)
 	})
 	if err != nil {
 		return nil, err
@@ -459,32 +510,27 @@ func (t *AuthTransport) refreshAndSwap(ctx context.Context, seenGen int64) (*pro
 			return cur, nil
 		}
 
-		newGen, err := t.refreshLocked(ctx, seenGen)
+		sfCtx := context.WithoutCancel(ctx)
+		newGen, err := t.refreshLocked(sfCtx, seenGen)
 		if err != nil {
 			return nil, err
 		}
 
 		var expiresAt *time.Time
 		if t.cfg.Store != nil {
-			if info, infoErr := t.cfg.Store.Info(ctx, t.secretKeyForAuth()); infoErr == nil && info != nil {
+			if info, infoErr := t.cfg.Store.Info(sfCtx, t.secretKeyForAuth()); infoErr == nil && info != nil {
 				expiresAt = info.ExpiresAt
 			}
 		}
 
 		// Start N+1 proxy and verify readiness BEFORE swapping atomic.Pointer.
 		// If N+1 fails, leave old handle untouched (clean rollback).
-		newHandle, err := t.startProxyHandle(ctx, newGen, expiresAt)
+		newHandle, err := t.startProxyHandle(sfCtx, newGen, expiresAt)
 		if err != nil {
 			return nil, fmt.Errorf("authproxy: start replacement proxy gen %d: %w", newGen, err)
 		}
 
-		oldHandle := t.current.Swap(newHandle)
-		if oldHandle != nil {
-			t.draining.Go(func() {
-				oldHandle.stop(t.cfg.DrainHTTPTimeout)
-			})
-		}
-		return newHandle, nil
+		return t.installHandle(newHandle, false)
 	})
 	if err != nil {
 		return nil, err
@@ -498,11 +544,7 @@ func (t *AuthTransport) refreshLocked(ctx context.Context, seenGen int64) (int64
 
 	// Fast check for negative invalid_grant cooldown before acquiring lock.
 	if meta, err := vault.LoadMetaOrEmpty(metaPath); err == nil && meta.InInvalidGrantCooldown(now) {
-		return 0, &AuthRequiredError{
-			ConnName: t.cfg.ConnName,
-			Reason:   "invalid_grant cooldown active",
-			Err:      ErrInvalidGrant,
-		}
+		return 0, t.invalidGrantErr()
 	}
 
 	lockCtx, lockCancel := context.WithTimeout(ctx, t.cfg.RefreshTimeout)
@@ -520,11 +562,7 @@ func (t *AuthTransport) refreshLocked(ctx context.Context, seenGen int64) (int64
 		return 0, fmt.Errorf("authproxy: load meta: %w", err)
 	}
 	if meta.InInvalidGrantCooldown(t.cfg.Now()) {
-		return 0, &AuthRequiredError{
-			ConnName: t.cfg.ConnName,
-			Reason:   "invalid_grant cooldown active",
-			Err:      ErrInvalidGrant,
-		}
+		return 0, t.invalidGrantErr()
 	}
 	if meta.Generation > seenGen {
 		// Another process already completed the refresh while we waited on flock.
@@ -555,6 +593,9 @@ func (t *AuthTransport) refreshLocked(ctx context.Context, seenGen int64) (int64
 }
 
 func (t *AuthTransport) runInternalRefresh(ctx context.Context) error {
+	if t.cfg.Store == nil {
+		return errors.New("authproxy: vault store is required to refresh credentials")
+	}
 	refreshKey := vault.RefreshTokenKey(t.cfg.ConnName)
 	refInfo, refInfoErr := t.cfg.Store.Info(ctx, refreshKey)
 	if refInfoErr != nil {
@@ -620,6 +661,9 @@ func (t *AuthTransport) startProxyHandle(ctx context.Context, generation int64, 
 
 	seq := t.spawnSeq.Add(1)
 	sockPath := filepath.Join(runDir, fmt.Sprintf("%d-%d-%d.sock", os.Getpid(), generation, seq))
+	if len(sockPath) > maxUnixSocketPathLen {
+		return nil, fmt.Errorf("authproxy: unix socket path %q (%d bytes) exceeds OS limit of %d bytes; shorten XDG_STATE_HOME", sockPath, len(sockPath), maxUnixSocketPathLen)
+	}
 
 	var proc ProxyProcess
 	if t.cfg.SpawnProxyFunc != nil {
@@ -632,9 +676,19 @@ func (t *AuthTransport) startProxyHandle(ctx context.Context, generation int64, 
 		return nil, err
 	}
 
-	doneCh := make(chan error, 1)
+	done := make(chan struct{})
+	handle := &proxyHandle{
+		sockPath:   sockPath,
+		nonceHex:   nonceHex,
+		generation: generation,
+		expiresAt:  expiresAt,
+		proc:       proc,
+		done:       done,
+	}
 	go func() {
-		doneCh <- proc.Wait()
+		waitErr := proc.Wait()
+		handle.exitErr.Store(&waitErr)
+		close(done)
 	}()
 
 	udsTransport := newUDSTransport(sockPath)
@@ -642,17 +696,8 @@ func (t *AuthTransport) startProxyHandle(ctx context.Context, generation int64, 
 		Transport:     udsTransport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-
-	handle := &proxyHandle{
-		sockPath:   sockPath,
-		nonceHex:   nonceHex,
-		generation: generation,
-		expiresAt:  expiresAt,
-		proc:       proc,
-		doneCh:     doneCh,
-		client:     udsClient,
-		transport:  udsTransport,
-	}
+	handle.client = udsClient
+	handle.transport = udsTransport
 
 	if err := t.waitReady(ctx, handle); err != nil {
 		handle.stop(2 * time.Second)
@@ -699,24 +744,32 @@ func (t *AuthTransport) spawnSubprocessProxy(sockPath, nonceHex string) (ProxyPr
 	return &osProxyProcess{cmd: cmd}, nil
 }
 
+// maxUnixSocketPathLen reserves space under POSIX sun_path limits (104 bytes on macOS, 108 on Linux).
+const maxUnixSocketPathLen = 103
+
 func (t *AuthTransport) waitReady(ctx context.Context, h *proxyHandle) error {
 	deadline := time.NewTimer(t.cfg.ReadyTimeout)
 	defer deadline.Stop()
 
-	backoff := 10 * time.Millisecond
+	backoff := 2 * time.Millisecond
 	const maxBackoff = 100 * time.Millisecond
 
-	for {
+	checkAbort := func() error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case err := <-h.doneCh:
-			// Put error back so stop() / isDead() observe it.
-			h.doneCh <- err
-			return fmt.Errorf("authproxy: _auth-proxy exited before ready: %v", err)
+		case <-h.done:
+			return fmt.Errorf("authproxy: _auth-proxy exited before ready: %v", h.waitErr())
 		case <-deadline.C:
 			return fmt.Errorf("authproxy: timed out waiting for %s on %s", ReadyPath, h.sockPath)
 		default:
+			return nil
+		}
+	}
+
+	for {
+		if err := checkAbort(); err != nil {
+			return err
 		}
 
 		probeCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
@@ -742,10 +795,9 @@ func (t *AuthTransport) waitReady(ctx context.Context, h *proxyHandle) error {
 		case <-ctx.Done():
 			sleep.Stop()
 			return ctx.Err()
-		case err := <-h.doneCh:
+		case <-h.done:
 			sleep.Stop()
-			h.doneCh <- err
-			return fmt.Errorf("authproxy: _auth-proxy exited before ready: %v", err)
+			return fmt.Errorf("authproxy: _auth-proxy exited before ready: %v", h.waitErr())
 		case <-deadline.C:
 			sleep.Stop()
 			return fmt.Errorf("authproxy: timed out waiting for %s on %s", ReadyPath, h.sockPath)
@@ -824,8 +876,28 @@ func prepareReplayableBody(req *http.Request, maxBytes int64) ([]byte, bool, err
 	if req.ContentLength > maxBytes {
 		return nil, false, nil
 	}
+	if req.GetBody != nil && req.ContentLength >= 0 {
+		// Caller already provides an idempotent replay reader; skip double-buffering.
+		rc, err := req.GetBody()
+		if err == nil {
+			buf, rErr := io.ReadAll(io.LimitReader(rc, maxBytes+1))
+			_ = rc.Close()
+			if rErr == nil && int64(len(buf)) <= maxBytes {
+				return buf, true, nil
+			}
+		}
+	}
 	limited := io.LimitReader(req.Body, maxBytes+1)
-	buf, err := io.ReadAll(limited)
+	var buf []byte
+	var err error
+	if req.ContentLength > 0 && req.ContentLength <= maxBytes {
+		var bb bytes.Buffer
+		bb.Grow(int(req.ContentLength))
+		_, err = bb.ReadFrom(limited)
+		buf = bb.Bytes()
+	} else {
+		buf, err = io.ReadAll(limited)
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -855,7 +927,7 @@ func parseInsufficientScopeError(connName string, resp *http.Response) *Insuffic
 		return nil
 	}
 	for _, c := range challenges {
-		if c.Scheme != "bearer" {
+		if !strings.EqualFold(c.Scheme, "bearer") {
 			continue
 		}
 		if strings.EqualFold(c.Params["error"], "insufficient_scope") {

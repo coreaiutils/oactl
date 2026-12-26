@@ -20,30 +20,30 @@ func (c *CompletionCmd) Run(app *AppContext) error {
 	case "fish":
 		_, err := fmt.Fprint(app.Stdout, fishCompletion)
 		return err
-	default:
-		return usageErr(fmt.Errorf("unsupported shell %q (want bash, zsh, or fish)", c.Shell))
 	}
+	return usageErr(fmt.Errorf("unsupported shell %q (want bash, zsh, or fish)", c.Shell))
 }
 
 const bashCompletion = `_oactl_completions() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
-  local prev="${COMP_WORDS[COMP_CWORD-1]}"
   local cmds="add remove login logout refresh status schema serve call exec export doctor completion"
   if [[ ${COMP_CWORD} -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
     return 0
   fi
-  case "${COMP_WORDS[1]}" in
-    schema)
-      COMPREPLY=( $(compgen -W "refresh tools" -- "${cur}") )
-      ;;
-    export)
-      COMPREPLY=( $(compgen -W "mcpgw" -- "${cur}") )
-      ;;
-    completion)
-      COMPREPLY=( $(compgen -W "bash zsh fish" -- "${cur}") )
-      ;;
-  esac
+  if [[ ${COMP_CWORD} -eq 2 ]]; then
+    case "${COMP_WORDS[1]}" in
+      schema)
+        COMPREPLY=( $(compgen -W "refresh tools" -- "${cur}") )
+        ;;
+      export)
+        COMPREPLY=( $(compgen -W "mcpgw" -- "${cur}") )
+        ;;
+      completion)
+        COMPREPLY=( $(compgen -W "bash zsh fish" -- "${cur}") )
+        ;;
+    esac
+  fi
 }
 complete -F _oactl_completions oactl
 `
@@ -73,7 +73,7 @@ _oactl() {
       _describe 'command' commands
       ;;
     args)
-      case $words[1] in
+      case $line[1] in
         schema) _values 'subcommand' refresh tools ;;
         export) _values 'subcommand' mcpgw ;;
         completion) _values 'shell' bash zsh fish ;;

@@ -86,7 +86,17 @@ func Discover(ctx context.Context, client *http.Client, resourceURL, issuerOverr
 		issuer = u.String()
 	}
 
-	asm, err := auth.GetAuthServerMetadata(ctx, issuer, client)
+	// Capture device_authorization_endpoint during GetAuthServerMetadata to avoid
+	// re-fetching the same well-known discovery URLs a second time.
+	capClient := *client
+	baseRT := capClient.Transport
+	if baseRT == nil {
+		baseRT = http.DefaultTransport
+	}
+	captureRT := &deviceEndpointCaptureTransport{base: baseRT}
+	capClient.Transport = captureRT
+
+	asm, err := auth.GetAuthServerMetadata(ctx, issuer, &capClient)
 	if err != nil {
 		return nil, fmt.Errorf("oauth discover: authorization server metadata for %q: %w", issuer, err)
 	}
@@ -99,7 +109,7 @@ func Discover(ctx context.Context, client *http.Client, resourceURL, issuerOverr
 		}
 	}
 
-	deviceEndpoint := fetchDeviceAuthEndpoint(ctx, issuer, client)
+	deviceEndpoint := captureRT.endpoint
 	resource := resourceURL
 	if prm != nil && prm.Resource != "" {
 		resource = prm.Resource
@@ -399,6 +409,9 @@ func persistLoginOutcome(
 		if err := opts.Store.Set(ctx, vault.ClientSecretKey(opts.ConnName), []byte(clientSecret), 0); err != nil {
 			return nil, fmt.Errorf("oauth login: persist client_secret: %w", err)
 		}
+	} else {
+		// Remove stale client_secret from a previous confidential-client login.
+		_ = opts.Store.Delete(ctx, vault.ClientSecretKey(opts.ConnName))
 	}
 	if tok.RefreshToken != "" {
 		if err := opts.Store.Set(ctx, vault.RefreshTokenKey(opts.ConnName), []byte(tok.RefreshToken), 0); err != nil {
@@ -614,7 +627,9 @@ func Refresh(ctx context.Context, opts RefreshOptions) (*RefreshResult, error) {
 			cooldown := now.Add(InvalidGrantCooldown)
 			meta.InvalidGrantUntil = &cooldown
 			meta.UpdatedAt = now
-			_ = vault.SaveMeta(metaPath, meta)
+			if saveErr := vault.SaveMeta(metaPath, meta); saveErr != nil {
+				return nil, fmt.Errorf("%w: %s (and failed to record cooldown: %v)", ErrInvalidGrant, cmp.Or(tr.ErrorDesc, "refresh token rejected"), saveErr)
+			}
 			return nil, fmt.Errorf("%w: %s", ErrInvalidGrant, cmp.Or(tr.ErrorDesc, "refresh token rejected"))
 		}
 		if tr.Error != "" {
@@ -637,10 +652,12 @@ func Refresh(ctx context.Context, opts RefreshOptions) (*RefreshResult, error) {
 		rotated = true
 	}
 
-	// (2) Persist access_token to opq with --ttl.
+	// (2) Persist access_token to opq with --ttl (clamped against int64 duration overflow).
+	const maxExpiresInSecs = int64(1<<62 - 1) / int64(time.Second)
 	ttl := DefaultAccessTokenTTL
 	if tr.ExpiresIn > 0 {
-		ttl = time.Duration(tr.ExpiresIn) * time.Second
+		secs := min(tr.ExpiresIn, maxExpiresInSecs)
+		ttl = time.Duration(secs) * time.Second
 	}
 	if err := opts.Store.Set(ctx, vault.AccessTokenKey(opts.ConnName), []byte(tr.AccessToken), ttl); err != nil {
 		return nil, fmt.Errorf("oauth refresh: persist access_token: %w", err)
@@ -690,7 +707,7 @@ func discoverPRM(ctx context.Context, client *http.Client, resourceURL string) *
 		resource string
 	}
 	var candidates []candidate
-	if metadataURLFromHeader != "" {
+	if metadataURLFromHeader != "" && isSafeMetadataURL(metadataURLFromHeader, resourceURL) {
 		candidates = append(candidates, candidate{metaURL: metadataURLFromHeader, resource: resourceURL})
 	}
 	if ru, err := url.Parse(resourceURL); err == nil {
@@ -710,8 +727,12 @@ func discoverPRM(ctx context.Context, client *http.Client, resourceURL string) *
 		candidates = append(candidates, candidate{metaURL: mu.String(), resource: rootRes.String()})
 	}
 
+	safeClient := *client
+	if safeClient.CheckRedirect == nil {
+		safeClient.CheckRedirect = authproxy.CheckSameOrigin
+	}
 	for _, c := range candidates {
-		prm, err := oauthex.GetProtectedResourceMetadata(ctx, c.metaURL, c.resource, client)
+		prm, err := oauthex.GetProtectedResourceMetadata(ctx, c.metaURL, c.resource, &safeClient)
 		if err == nil && prm != nil && len(prm.AuthorizationServers) > 0 {
 			return prm
 		}
@@ -719,51 +740,56 @@ func discoverPRM(ctx context.Context, client *http.Client, resourceURL string) *
 	return nil
 }
 
-func fetchDeviceAuthEndpoint(ctx context.Context, issuer string, client *http.Client) string {
-	base, err := url.Parse(issuer)
-	if err != nil {
-		return ""
+// isSafeMetadataURL prevents SSRF from untrusted WWW-Authenticate resource_metadata URLs.
+func isSafeMetadataURL(metaRaw, resourceRaw string) bool {
+	mu, err := url.Parse(strings.TrimSpace(metaRaw))
+	if err != nil || mu.Host == "" || mu.User != nil {
+		return false
 	}
-	issuerPath := strings.Trim(base.Path, "/")
-	var urls []string
-	if issuerPath == "" {
-		u1 := *base
-		u1.Path = "/.well-known/oauth-authorization-server"
-		u2 := *base
-		u2.Path = "/.well-known/openid-configuration"
-		urls = []string{u1.String(), u2.String()}
-	} else {
-		u1 := *base
-		u1.Path = "/.well-known/oauth-authorization-server/" + issuerPath
-		u2 := *base
-		u2.Path = "/.well-known/openid-configuration/" + issuerPath
-		u3 := *base
-		u3.Path = "/" + issuerPath + "/.well-known/openid-configuration"
-		urls = []string{u1.String(), u2.String(), u3.String()}
+	ru, rErr := url.Parse(resourceRaw)
+	if rErr != nil {
+		return false
 	}
+	scheme := strings.ToLower(mu.Scheme)
+	if scheme == "https" {
+		return strings.EqualFold(mu.Host, ru.Host)
+	}
+	if scheme == "http" {
+		host := mu.Hostname()
+		isLoopback := host == "127.0.0.1" || host == "localhost" || host == "::1"
+		return isLoopback && strings.EqualFold(mu.Host, ru.Host)
+	}
+	return false
+}
 
-	for _, u := range urls {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-		if err != nil {
-			continue
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			continue
-		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+// deviceEndpointCaptureTransport extracts device_authorization_endpoint from
+// the authorization server metadata JSON fetched by auth.GetAuthServerMetadata
+// without making duplicate well-known HTTP requests.
+type deviceEndpointCaptureTransport struct {
+	base     http.RoundTripper
+	endpoint string
+}
+
+func (t *deviceEndpointCaptureTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil || resp == nil || resp.StatusCode != http.StatusOK || t.endpoint != "" {
+		return resp, err
+	}
+	if strings.Contains(req.URL.Path, "/.well-known/") || strings.Contains(req.URL.Path, "openid-configuration") {
+		body, rErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			continue
-		}
-		var doc struct {
-			DeviceAuthorizationEndpoint string `json:"device_authorization_endpoint"`
-		}
-		if json.Unmarshal(body, &doc) == nil && doc.DeviceAuthorizationEndpoint != "" {
-			return doc.DeviceAuthorizationEndpoint
+		if rErr == nil {
+			var doc struct {
+				DeviceAuthorizationEndpoint string `json:"device_authorization_endpoint"`
+			}
+			if json.Unmarshal(body, &doc) == nil && doc.DeviceAuthorizationEndpoint != "" {
+				t.endpoint = doc.DeviceAuthorizationEndpoint
+			}
+			resp.Body = io.NopCloser(bytes.NewReader(body))
+			resp.ContentLength = int64(len(body))
 		}
 	}
-	return ""
+	return resp, nil
 }
 
 // prmFallbackTransport intercepts 404 responses on /.well-known/oauth-protected-resource
@@ -778,25 +804,24 @@ type prmFallbackTransport struct {
 
 func (t *prmFallbackTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := t.base.RoundTrip(req)
-	if t.issuer != "" && strings.HasPrefix(req.URL.Path, "/.well-known/oauth-protected-resource") {
-		if err != nil || resp.StatusCode == http.StatusNotFound {
-			if resp != nil {
-				_, _ = io.Copy(io.Discard, resp.Body)
-				_ = resp.Body.Close()
-			}
-			payload, _ := json.Marshal(oauthex.ProtectedResourceMetadata{
-				Resource:             t.resource,
-				AuthorizationServers: []string{t.issuer},
-			})
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     http.Header{"Content-Type": {"application/json"}},
-				Body:       io.NopCloser(bytes.NewReader(payload)),
-				Request:    req,
-			}, nil
-		}
+	if err != nil {
+		return nil, err
 	}
-	return resp, err
+	if t.issuer != "" && strings.HasPrefix(req.URL.Path, "/.well-known/oauth-protected-resource") && resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		payload, _ := json.Marshal(oauthex.ProtectedResourceMetadata{
+			Resource:             t.resource,
+			AuthorizationServers: []string{t.issuer},
+		})
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(bytes.NewReader(payload)),
+			Request:    req,
+		}, nil
+	}
+	return resp, nil
 }
 
 func withPRMFallbackClient(base *http.Client, resource, issuer string) *http.Client {

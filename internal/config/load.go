@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -138,42 +137,9 @@ func Save(path string, cfg *Config) error {
 		return fmt.Errorf("yaml encoder close: %w", err)
 	}
 
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create config directory %q: %w", dir, err)
+	if err := WriteFileAtomic(path, buf.Bytes(), 0o600); err != nil {
+		return fmt.Errorf("save config %q: %w", path, err)
 	}
-
-	tmp, err := os.CreateTemp(dir, ".oactl-connections-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp config: %w", err)
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("chmod temp config: %w", err)
-	}
-	if _, err := tmp.Write(buf.Bytes()); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write temp config: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("fsync temp config: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp config: %w", err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("rename temp config to %q: %w", path, err)
-	}
-	cleanup = false
 	return nil
 }
 
@@ -303,11 +269,22 @@ func validateAuth(prefix string, auth *AuthConfig, errs *[]error) {
 	if auth.Issuer != "" {
 		if u, err := url.Parse(auth.Issuer); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			*errs = append(*errs, fmt.Errorf("%s: invalid issuer %q", prefix, auth.Issuer))
+		} else if u.User != nil {
+			*errs = append(*errs, fmt.Errorf("%s: issuer must not embed credentials; store secrets in opq", prefix))
 		}
 	}
 	if auth.ClientMetadataURL != "" {
 		if u, err := url.Parse(auth.ClientMetadataURL); err != nil || u.Scheme != "https" || u.Host == "" {
 			*errs = append(*errs, fmt.Errorf("%s: client_metadata_url %q must be https", prefix, auth.ClientMetadataURL))
+		} else if u.User != nil {
+			*errs = append(*errs, fmt.Errorf("%s: client_metadata_url must not embed credentials; store secrets in opq", prefix))
+		}
+	}
+	if auth.Resource != "" {
+		if u, err := url.Parse(auth.Resource); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			*errs = append(*errs, fmt.Errorf("%s: invalid resource %q", prefix, auth.Resource))
+		} else if u.User != nil {
+			*errs = append(*errs, fmt.Errorf("%s: resource must not embed credentials; store secrets in opq", prefix))
 		}
 	}
 
@@ -317,10 +294,32 @@ func validateAuth(prefix string, auth *AuthConfig, errs *[]error) {
 		default:
 			*errs = append(*errs, fmt.Errorf("%s: api_key_in %q must be header or query", prefix, auth.APIKeyIn))
 		}
-		if strings.TrimSpace(auth.APIKeyName) == "" {
+		name := strings.TrimSpace(auth.APIKeyName)
+		if name == "" {
 			*errs = append(*errs, fmt.Errorf("%s: api_key_name is required when auth.type is api_key", prefix))
+		} else if auth.APIKeyIn != "query" && !isValidHeaderName(name) {
+			*errs = append(*errs, fmt.Errorf("%s: invalid api_key_name header %q", prefix, auth.APIKeyName))
 		}
 	}
+}
+
+func isValidHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+			continue
+		}
+		if !isAlpha && !isDigit {
+			return false
+		}
+	}
+	return true
 }
 
 func resolveAlias(n *yaml.Node) *yaml.Node {

@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/coreaiutils/oactl/internal/config"
 )
 
 // ConnMeta holds non-secret per-connection OAuth metadata stored in meta/<conn>.json (0600).
@@ -73,42 +75,9 @@ func SaveMeta(path string, meta *ConnMeta) error {
 	}
 	data = append(data, '\n')
 
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create meta dir %q: %w", dir, err)
+	if err := config.WriteFileAtomic(path, data, 0o600); err != nil {
+		return fmt.Errorf("save meta %q: %w", path, err)
 	}
-
-	tmp, err := os.CreateTemp(dir, ".oactl-meta-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp meta: %w", err)
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("chmod temp meta: %w", err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write temp meta: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("fsync temp meta: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp meta: %w", err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("rename temp meta to %q: %w", path, err)
-	}
-	cleanup = false
 	return nil
 }
 

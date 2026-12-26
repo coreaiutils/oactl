@@ -3,8 +3,9 @@ package main
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -49,17 +50,21 @@ func (c *StatusCmd) Run(app *AppContext) error {
 		}
 		names = []string{c.Name}
 	} else {
-		for k := range cfg.Connections {
-			names = append(names, k)
+		names = slices.Sorted(maps.Keys(cfg.Connections))
+	}
+
+	var preloaded map[string]vault.SecretInfo
+	if len(names) > 1 {
+		if list, listErr := app.Store.List(app.Ctx, "oactl."); listErr == nil {
+			preloaded = indexSecrets(list)
 		}
-		sort.Strings(names)
 	}
 
 	now := app.now()
 	results := make([]connectionStatus, 0, len(names))
 	for _, name := range names {
 		conn := cfg.Connections[name]
-		st := inspectConnectionStatus(app, name, conn, now)
+		st := inspectConnectionStatus(app, name, conn, now, preloaded)
 		results = append(results, st)
 	}
 
@@ -90,7 +95,26 @@ func (c *StatusCmd) Run(app *AppContext) error {
 	return nil
 }
 
-func inspectConnectionStatus(app *AppContext, name string, conn *config.Connection, now time.Time) connectionStatus {
+func indexSecrets(list []vault.SecretInfo) map[string]vault.SecretInfo {
+	m := make(map[string]vault.SecretInfo, len(list))
+	for _, item := range list {
+		m[item.Name] = item
+	}
+	return m
+}
+
+func lookupSecretInfo(app *AppContext, key string, preloaded map[string]vault.SecretInfo) (*vault.SecretInfo, error) {
+	if preloaded != nil {
+		if info, ok := preloaded[key]; ok {
+			copyInfo := info
+			return &copyInfo, nil
+		}
+		return nil, vault.ErrSecretNotFound
+	}
+	return app.Store.Info(app.Ctx, key)
+}
+
+func inspectConnectionStatus(app *AppContext, name string, conn *config.Connection, now time.Time, preloaded map[string]vault.SecretInfo) connectionStatus {
 	authType := conn.EffectiveAuthType()
 	st := connectionStatus{
 		Name:     name,
@@ -120,7 +144,7 @@ func inspectConnectionStatus(app *AppContext, name string, conn *config.Connecti
 		primaryKey = vault.StaticSecretKey(name)
 	}
 
-	info, err := app.Store.Info(app.Ctx, primaryKey)
+	info, err := lookupSecretInfo(app, primaryKey, preloaded)
 	switch {
 	case err == nil && info != nil:
 		st.Secrets[primaryKey] = info.NormalizedStatus()
@@ -143,11 +167,11 @@ func inspectConnectionStatus(app *AppContext, name string, conn *config.Connecti
 	}
 
 	if authType == config.AuthOAuth2 {
-		if rInfo, rErr := app.Store.Info(app.Ctx, vault.RefreshTokenKey(name)); rErr == nil && rInfo != nil {
+		if rInfo, rErr := lookupSecretInfo(app, vault.RefreshTokenKey(name), preloaded); rErr == nil && rInfo != nil {
 			st.Secrets[vault.RefreshTokenKey(name)] = rInfo.NormalizedStatus()
 			st.HasRefreshToken = rInfo.IsActive(now)
 		}
-		if cInfo, cErr := app.Store.Info(app.Ctx, vault.ClientSecretKey(name)); cErr == nil && cInfo != nil {
+		if cInfo, cErr := lookupSecretInfo(app, vault.ClientSecretKey(name), preloaded); cErr == nil && cInfo != nil {
 			st.Secrets[vault.ClientSecretKey(name)] = cInfo.NormalizedStatus()
 		}
 		if st.InvalidGrantUntil != nil {

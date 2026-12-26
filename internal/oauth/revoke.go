@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/coreaiutils/oactl/internal/authproxy"
 )
 
 // DefaultRevokeTimeout is the bounded timeout for best-effort RFC 7009 token revocation.
@@ -70,7 +72,10 @@ func RevokeToken(ctx context.Context, opts RevokeOptions) error {
 
 	client := opts.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: timeout}
+		client = &http.Client{
+			Timeout:       timeout,
+			CheckRedirect: authproxy.CheckSameOrigin,
+		}
 	}
 
 	resp, err := client.Do(req)

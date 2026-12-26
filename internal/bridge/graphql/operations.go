@@ -6,10 +6,11 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"unicode"
 
 	"github.com/vektah/gqlparser/v2/ast"
 	"github.com/vektah/gqlparser/v2/parser"
+
+	"github.com/coreaiutils/oactl/internal/bridge"
 )
 
 const maxInputTypeDepth = 12
@@ -51,7 +52,7 @@ func LoadCuratedOperations(operationsDir string, schema *ast.Schema) ([]CuratedO
 	sort.Strings(files)
 
 	var ops []CuratedOperation
-	usedNames := make(map[string]int)
+	usedNames := make(map[string]bool)
 
 	for _, file := range files {
 		raw, err := os.ReadFile(file)
@@ -80,16 +81,22 @@ func LoadCuratedOperations(operationsDir string, schema *ast.Schema) ([]CuratedO
 			if rawName == "" {
 				rawName = baseName
 			}
-			toolName := toSnakeCase(rawName)
+			toolName := bridge.ToSnakeCase(rawName)
 			// Avoid colliding with built-in GraphQL bridge tools.
 			if toolName == "query" || toolName == "mutate" || toolName == "inspect_type" {
 				toolName = "op_" + toolName
 			}
-			if n, exists := usedNames[toolName]; exists {
-				usedNames[toolName] = n + 1
-				toolName = fmt.Sprintf("%s_%d", toolName, n+1)
+			if !usedNames[toolName] {
+				usedNames[toolName] = true
 			} else {
-				usedNames[toolName] = 1
+				for suffix := 2; ; suffix++ {
+					cand := fmt.Sprintf("%s_%d", toolName, suffix)
+					if !usedNames[cand] {
+						usedNames[cand] = true
+						toolName = cand
+						break
+					}
+				}
 			}
 
 			isQuery := op.Operation == ast.Query || op.Operation == ""
@@ -231,43 +238,4 @@ func gqlTypeToJSONSchema(t *ast.Type, schema *ast.Schema, depth int, visited map
 	default:
 		return map[string]any{"type": "object"}
 	}
-}
-
-func toSnakeCase(s string) string {
-	var b strings.Builder
-	runes := []rune(strings.TrimSpace(s))
-	prevUnderscore := true
-
-	for i, r := range runes {
-		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
-			if !prevUnderscore {
-				b.WriteByte('_')
-				prevUnderscore = true
-			}
-			continue
-		}
-		if unicode.IsUpper(r) {
-			if i > 0 && !prevUnderscore {
-				prev := runes[i-1]
-				nextLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
-				if unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextLower) {
-					b.WriteByte('_')
-				}
-			}
-			b.WriteRune(unicode.ToLower(r))
-			prevUnderscore = false
-			continue
-		}
-		b.WriteRune(r)
-		prevUnderscore = false
-	}
-
-	out := strings.Trim(b.String(), "_")
-	if out == "" {
-		return "op"
-	}
-	if unicode.IsDigit(rune(out[0])) {
-		out = "op_" + out
-	}
-	return out
 }

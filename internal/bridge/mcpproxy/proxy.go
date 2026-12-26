@@ -33,12 +33,11 @@ type ReauthPayload struct {
 
 // Options configures a Remote MCP proxy bridge.
 type Options struct {
-	ConnName           string
-	URL                string
-	Transport          string // "http" (Streamable HTTP, default) or "sse"
-	HTTPClient         *http.Client
-	CachePath          string
-	OnToolsListChanged func()
+	ConnName   string
+	URL        string
+	Transport  string // "http" (Streamable HTTP, default) or "sse"
+	HTTPClient *http.Client
+	CachePath  string
 }
 
 // CachePath returns the canonical catalog cache file path for a Remote MCP connection.
@@ -55,12 +54,11 @@ type toolCatalogCache struct {
 // Bridge proxies a remote MCP server over Streamable HTTP or SSE using an injected *http.Client.
 // It implements bridge.Bridge and propagates tools, resources, ping, tools/list_changed, and ToolAnnotations.
 type Bridge struct {
-	connName           string
-	url                string
-	transport          string
-	httpClient         *http.Client
-	cachePath          string
-	onToolsListChanged func()
+	connName   string
+	url        string
+	transport  string
+	httpClient *http.Client
+	cachePath  string
 
 	mu      sync.Mutex
 	client  *mcp.Client
@@ -88,24 +86,17 @@ func New(opts Options) (*Bridge, error) {
 	}
 
 	b := &Bridge{
-		connName:           opts.ConnName,
-		url:                opts.URL,
-		transport:          transport,
-		httpClient:         httpClient,
-		cachePath:          opts.CachePath,
-		onToolsListChanged: opts.OnToolsListChanged,
+		connName:   opts.ConnName,
+		url:        opts.URL,
+		transport:  transport,
+		httpClient: httpClient,
+		cachePath:  opts.CachePath,
 	}
 
 	b.client = mcp.NewClient(&mcp.Implementation{
 		Name:    "oactl-mcpproxy",
 		Version: "1.0.0",
-	}, &mcp.ClientOptions{
-		ToolListChangedHandler: func(_ context.Context, _ *mcp.ToolListChangedRequest) {
-			if b.onToolsListChanged != nil {
-				b.onToolsListChanged()
-			}
-		},
-	})
+	}, nil)
 
 	return b, nil
 }
@@ -210,6 +201,7 @@ func (b *Bridge) fetchTools(ctx context.Context) ([]*mcp.Tool, error) {
 
 	var all []*mcp.Tool
 	var cursor string
+	seenCursors := make(map[string]bool)
 	for {
 		res, err := sess.ListTools(ctx, &mcp.ListToolsParams{Cursor: cursor})
 		if err != nil {
@@ -217,9 +209,10 @@ func (b *Bridge) fetchTools(ctx context.Context) ([]*mcp.Tool, error) {
 			return nil, fmt.Errorf("mcpproxy tools/list %q: %w", b.connName, err)
 		}
 		all = append(all, res.Tools...)
-		if res.NextCursor == "" {
+		if res.NextCursor == "" || seenCursors[res.NextCursor] {
 			break
 		}
+		seenCursors[res.NextCursor] = true
 		cursor = res.NextCursor
 	}
 	return all, nil
@@ -282,6 +275,7 @@ func (b *Bridge) ListResources(ctx context.Context) ([]*mcp.Resource, error) {
 
 	var all []*mcp.Resource
 	var cursor string
+	seenCursors := make(map[string]bool)
 	for {
 		res, err := sess.ListResources(ctx, &mcp.ListResourcesParams{Cursor: cursor})
 		if err != nil {
@@ -290,16 +284,17 @@ func (b *Bridge) ListResources(ctx context.Context) ([]*mcp.Resource, error) {
 			}
 			b.resetSession(sess)
 			if IsReauthError(err) && b.cachePath != "" {
-				if _, cacheErr := loadToolCache(b.cachePath); cacheErr == nil {
+				if _, cacheErr := os.Stat(b.cachePath); cacheErr == nil {
 					return nil, nil
 				}
 			}
 			return nil, fmt.Errorf("mcpproxy resources/list %q: %w", b.connName, err)
 		}
 		all = append(all, res.Resources...)
-		if res.NextCursor == "" {
+		if res.NextCursor == "" || seenCursors[res.NextCursor] {
 			break
 		}
+		seenCursors[res.NextCursor] = true
 		cursor = res.NextCursor
 	}
 	return all, nil
@@ -373,12 +368,11 @@ func saveToolCache(path, connName string, tools []*mcp.Tool) error {
 		UpdatedAt:  time.Now().UTC(),
 		Tools:      tools,
 	}
-	data, err := json.MarshalIndent(payload, "", "  ")
+	data, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("marshal mcp tool cache: %w", err)
 	}
-	data = append(data, '\n')
-	return writeFileAtomic(path, data, 0o600)
+	return config.WriteFileAtomic(path, data, 0o600)
 }
 
 func loadToolCache(path string) ([]*mcp.Tool, error) {
@@ -391,43 +385,4 @@ func loadToolCache(path string) ([]*mcp.Tool, error) {
 		return nil, fmt.Errorf("decode mcp tool cache %q: %w", path, err)
 	}
 	return payload.Tools, nil
-}
-
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create dir %q: %w", dir, err)
-	}
-	tmp, err := os.CreateTemp(dir, ".oactl-cache-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp file: %w", err)
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
 }

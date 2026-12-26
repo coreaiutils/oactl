@@ -3,13 +3,13 @@ package authproxy
 import (
 	"bufio"
 	"cmp"
+	"compress/gzip"
 	"context"
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
-	"mime"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -158,6 +158,8 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 			pr.Out.Header.Del(HeaderNonce)
 			pr.Out.Header.Del(HeaderTargetScheme)
 			pr.Out.Header.Del(HeaderTargetHost)
+			// Request uncompressed responses so streaming scrubbing always sees plaintext.
+			pr.Out.Header.Del("Accept-Encoding")
 
 			pr.Out.URL.Scheme = targetURL.Scheme
 			pr.Out.URL.Host = targetURL.Host
@@ -181,15 +183,32 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 				return ErrResponseTooLarge
 			}
 
+			mediaType, mtErr := parseMediaTypeLower(resp.Header.Get("Content-Type"))
+			needScrub := lockedSecret != nil && lockedSecret.Size() > 0 && shouldScrub(resp.StatusCode, mediaType, mtErr)
+
 			body := newLimitedReadCloser(resp.Body, maxRespBytes)
 
-			if lockedSecret != nil && lockedSecret.Size() > 0 && shouldScrub(resp.StatusCode, resp.Header.Get("Content-Type")) {
+			if needScrub {
+				if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
+					rawBody := body
+					gzr, gzErr := gzip.NewReader(rawBody)
+					if gzErr != nil {
+						_ = rawBody.Close()
+						return fmt.Errorf("authproxy: decompress gzip response: %w", gzErr)
+					}
+					body = newLimitedReadCloser(&compositeReadCloser{Reader: gzr, closeFn: func() error {
+						err1 := gzr.Close()
+						err2 := rawBody.Close()
+						return errors.Join(err1, err2)
+					}}, maxRespBytes)
+					resp.Header.Del("Content-Encoding")
+				}
 				body = newScrubbingReadCloser(body, lockedSecret.Bytes())
 				resp.Header.Del("Content-Length")
 				resp.ContentLength = -1
 			}
 
-			if isSSEContentType(resp.Header.Get("Content-Type")) {
+			if mtErr == nil && mediaType == "text/event-stream" {
 				body = newDrainAwareSSEReader(body, drainingCh, drainSSEIdle)
 			}
 
@@ -276,6 +295,7 @@ func newUpstreamTransport() *http.Transport {
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
+		DisableCompression:    true,
 		ForceAttemptHTTP2:     true,
 	}
 }
@@ -285,12 +305,17 @@ func parseAllowedTarget(raw string) (*url.URL, error) {
 	if err != nil {
 		return nil, fmt.Errorf("authproxy: invalid target url %q: %w", raw, err)
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
 		return nil, fmt.Errorf("authproxy: target url scheme must be http or https, got %q", u.Scheme)
 	}
 	if u.Host == "" {
 		return nil, fmt.Errorf("authproxy: target url %q missing host", raw)
 	}
+	if u.User != nil {
+		return nil, errors.New("authproxy: target url must not embed credentials")
+	}
+	u.Scheme = scheme
 	return u, nil
 }
 
@@ -298,7 +323,27 @@ func sameOrigin(a, b *url.URL) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
+	if !strings.EqualFold(a.Scheme, b.Scheme) {
+		return false
+	}
+	return strings.EqualFold(normalizedHostPort(a), normalizedHostPort(b))
+}
+
+func normalizedHostPort(u *url.URL) string {
+	host := u.Hostname()
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		}
+	}
+	if port == "" {
+		return host
+	}
+	return net.JoinHostPort(host, port)
 }
 
 func isRedirectStatus(code int) bool {
@@ -314,12 +359,13 @@ func isRedirectStatus(code int) bool {
 	}
 }
 
-func isSSEContentType(ct string) bool {
-	mediaType, _, err := mime.ParseMediaType(ct)
-	if err != nil {
-		return false
-	}
-	return strings.EqualFold(mediaType, "text/event-stream")
+type compositeReadCloser struct {
+	io.Reader
+	closeFn func() error
+}
+
+func (c *compositeReadCloser) Close() error {
+	return c.closeFn()
 }
 
 func readNonce(r io.Reader) ([]byte, error) {
@@ -376,9 +422,17 @@ func injectAuth(req *http.Request, authType string, opts ProxyOptions, secret *m
 	case config.AuthAPIKey:
 		name := cmp.Or(opts.APIKeyName, "X-API-Key")
 		if strings.EqualFold(opts.APIKeyIn, "query") {
-			q := req.URL.Query()
-			q.Set(name, val)
-			req.URL.RawQuery = q.Encode()
+			if q, err := url.ParseQuery(req.URL.RawQuery); err == nil {
+				q.Set(name, val)
+				req.URL.RawQuery = q.Encode()
+			} else {
+				param := url.QueryEscape(name) + "=" + url.QueryEscape(val)
+				if req.URL.RawQuery == "" {
+					req.URL.RawQuery = param
+				} else {
+					req.URL.RawQuery += "&" + param
+				}
+			}
 		} else {
 			req.Header.Set(name, val)
 		}
@@ -393,6 +447,8 @@ type drainAwareSSEReader struct {
 	drainingCh  <-chan struct{}
 	idleTimeout time.Duration
 	closeOnce   sync.Once
+	timedOut    bool
+	buf         []byte
 }
 
 func newDrainAwareSSEReader(rc io.ReadCloser, drainingCh <-chan struct{}, idleTimeout time.Duration) io.ReadCloser {
@@ -404,24 +460,36 @@ func newDrainAwareSSEReader(rc io.ReadCloser, drainingCh <-chan struct{}, idleTi
 }
 
 func (d *drainAwareSSEReader) Read(p []byte) (int, error) {
+	if d.timedOut {
+		return 0, io.EOF
+	}
 	select {
 	case <-d.drainingCh:
-		// Server is draining: enforce idle timeout for this read.
+		// Server is draining: read into an internal buffer so the caller's slice p
+		// is never raced if the idle timer fires before d.rc.Read unblocks.
+		if cap(d.buf) < len(p) {
+			d.buf = make([]byte, len(p))
+		}
+		tmp := d.buf[:len(p)]
 		type readResult struct {
 			n   int
 			err error
 		}
 		ch := make(chan readResult, 1)
 		go func() {
-			n, err := d.rc.Read(p)
+			n, err := d.rc.Read(tmp)
 			ch <- readResult{n: n, err: err}
 		}()
 		timer := time.NewTimer(d.idleTimeout)
 		defer timer.Stop()
 		select {
 		case res := <-ch:
+			if res.n > 0 {
+				copy(p, tmp[:res.n])
+			}
 			return res.n, res.err
 		case <-timer.C:
+			d.timedOut = true
 			_ = d.Close()
 			return 0, io.EOF
 		}

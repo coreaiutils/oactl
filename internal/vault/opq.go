@@ -151,26 +151,34 @@ func (s *OPQStore) Set(ctx context.Context, key string, value []byte, ttl time.D
 	return nil
 }
 
+func (s *OPQStore) run(ctx context.Context, op string, captureStdout bool, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, s.binary, args...)
+	var stdout, stderr bytes.Buffer
+	if captureStdout {
+		cmd.Stdout = &stdout
+	}
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if IsNotFoundMessage(msg) {
+			return nil, fmt.Errorf("%s: %w", op, ErrSecretNotFound)
+		}
+		return nil, fmt.Errorf("%s: %w (%s)", op, err, msg)
+	}
+	return stdout.Bytes(), nil
+}
+
 // Info queries `opq info <key> --json`.
 func (s *OPQStore) Info(ctx context.Context, key string) (*SecretInfo, error) {
 	if strings.TrimSpace(key) == "" {
 		return nil, errors.New("opq info: key is empty")
 	}
-	cmd := exec.CommandContext(ctx, s.binary, "info", key, "--json")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if isNotFoundMessage(msg) {
-			return nil, fmt.Errorf("opq info %q: %w", key, ErrSecretNotFound)
-		}
-		return nil, fmt.Errorf("opq info %q: %w (%s)", key, err, msg)
+	out, err := s.run(ctx, fmt.Sprintf("opq info %q", key), true, "info", key, "--json")
+	if err != nil {
+		return nil, err
 	}
-
 	var info SecretInfo
-	if err := json.Unmarshal(stdout.Bytes(), &info); err != nil {
+	if err := json.Unmarshal(out, &info); err != nil {
 		return nil, fmt.Errorf("opq info %q: decode json: %w", key, err)
 	}
 	return &info, nil
@@ -212,18 +220,8 @@ func (s *OPQStore) Revoke(ctx context.Context, key string) error {
 	if strings.TrimSpace(key) == "" {
 		return errors.New("opq revoke: key is empty")
 	}
-	cmd := exec.CommandContext(ctx, s.binary, "revoke", key)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if isNotFoundMessage(msg) {
-			return fmt.Errorf("opq revoke %q: %w", key, ErrSecretNotFound)
-		}
-		return fmt.Errorf("opq revoke %q: %w (%s)", key, err, msg)
-	}
-	return nil
+	_, err := s.run(ctx, fmt.Sprintf("opq revoke %q", key), false, "revoke", key)
+	return err
 }
 
 // Delete removes one or more secrets and their metadata via `opq delete <keys...>`.
@@ -231,19 +229,8 @@ func (s *OPQStore) Delete(ctx context.Context, keys ...string) error {
 	if len(keys) == 0 {
 		return nil
 	}
-	args := append([]string{"delete"}, keys...)
-	cmd := exec.CommandContext(ctx, s.binary, args...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if isNotFoundMessage(msg) {
-			return fmt.Errorf("opq delete: %w", ErrSecretNotFound)
-		}
-		return fmt.Errorf("opq delete: %w (%s)", err, msg)
-	}
-	return nil
+	_, err := s.run(ctx, "opq delete", false, append([]string{"delete"}, keys...)...)
+	return err
 }
 
 // ExecCmd builds an *exec.Cmd invoking `opq exec --env VAR=secret_key ... -- <command> <args...>`.
@@ -274,6 +261,8 @@ func formatOpqTTL(d time.Duration) string {
 // notFoundMessage must not match other failures, such as "opq: command not found".
 var notFoundMessage = regexp.MustCompile(`(?i)\bsecret ("[^"]*" )?not found`)
 
-func isNotFoundMessage(msg string) bool {
+// IsNotFoundMessage reports whether msg is opq's missing-secret message rather than
+// another failure such as "opq: command not found".
+func IsNotFoundMessage(msg string) bool {
 	return notFoundMessage.MatchString(msg)
 }

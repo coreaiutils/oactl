@@ -145,7 +145,7 @@ func WriteManifest(path string, names []string, opts ExportOptions) error {
 		return err
 	}
 
-	return writeFileAtomic(path, merged, 0o600)
+	return config.WriteFileAtomic(path, merged, 0o600)
 }
 
 func mergeServerNode(srv *yaml.Node, connName string, opts ExportOptions) {
@@ -286,43 +286,4 @@ func quotedScalarNode(v string) *yaml.Node {
 		Style: yaml.DoubleQuotedStyle,
 		Value: v,
 	}
-}
-
-func writeFileAtomic(target string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(target)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create manifest directory %q: %w", dir, err)
-	}
-	tmp, err := os.CreateTemp(dir, ".oactl-mcpgw-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp manifest: %w", err)
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("chmod temp manifest: %w", err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write temp manifest: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("fsync temp manifest: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp manifest: %w", err)
-	}
-	if err := os.Rename(tmpName, target); err != nil {
-		return fmt.Errorf("rename temp manifest to %q: %w", target, err)
-	}
-	cleanup = false
-	return nil
 }
